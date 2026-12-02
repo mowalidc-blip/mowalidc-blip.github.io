@@ -61,7 +61,9 @@ let managedTripId = null;
 let managedTripOrders = [];
 let readyOrders = [];
 let readySelected = new Set();
-let usersFetchTried = false;
+let usersLoaded = false;
+let usersFetching = false;
+let usersLoadFailed = false;
 let followupTab = 'pending';
 let warehouseFilter = 'all';
 let courierRouteOrder = {};
@@ -466,9 +468,7 @@ async function loadRouteData(route) {
       rebuildIndexes();
       await saveMirror();
     } else if (route === 'settings') {
-      const r = await ApiClient.get('/api/users?limit=200');
-      S.users = r.users || [];
-      usersFetchTried = true;
+      await fetchUsers();
     }
   } catch (e) {
     if (e.status === 401) handleSessionExpired();
@@ -520,10 +520,11 @@ async function load() {
   try {
     const boot = await ApiClient.get('/api/boot');
     const prevOrders = S && S.user && S.user.role === 'courier' ? S.orders : null;
+    const prevUsers = S && S.users && S.users.length ? S.users : null;
     S = normalizeBoot(boot);
-    usersFetchTried = false;
     if (!allowedRoutes().includes(currentRoute)) currentRoute = routeFromHash() && allowedRoutes().includes(routeFromHash()) ? routeFromHash() : homeRoute();
     if (prevOrders) S.orders = prevOrders;
+    if (prevUsers) S.users = prevUsers; else usersLoaded = false;
     sessionActive = true;
     await saveMirror();
   } catch (e) {
@@ -1632,12 +1633,36 @@ async function requestCloseFlow(tripId, btnArg) {
   });
 }
 
+/* جلب المستخدمين: فشل عابر واحد لا يترك الجدول فارغًا للأبد؛ الحالة تُعاد لمحاولة جديدة. */
+async function fetchUsers() {
+  if (usersFetching || !S || S.user.role !== 'manager') return;
+  usersFetching = true;
+  try {
+    const r = await ApiClient.get('/api/users?limit=200');
+    S.users = r.users || [];
+    usersLoaded = true;
+    usersLoadFailed = false;
+  } catch (e) {
+    usersLoadFailed = true;
+    if (e.status === 401) handleSessionExpired();
+  } finally {
+    usersFetching = false;
+    if (currentRoute === 'settings') renderUsers();
+  }
+}
 function renderUsers() {
   const table = $('#usersTable');
   if (!table || !S || S.user.role !== 'manager') return;
-  if (!(S.users || []).length && !usersFetchTried && navigator.onLine && !sessionExpired) {
-    usersFetchTried = true;
-    ApiClient.get('/api/users?limit=200').then(r => { S.users = r.users || []; renderUsers(); }).catch(() => {});
+  if (!usersLoaded) {
+    if (!usersLoadFailed && navigator.onLine && !sessionExpired) fetchUsers();
+    $('#usersCount').textContent = '';
+    table.innerHTML = '<thead><tr><th>الاسم</th><th>اسم الدخول</th><th>الهاتف</th><th>الدور</th><th>الحالة</th><th>تاريخ الإنشاء</th><th>إجراءات</th></tr></thead><tbody><tr><td colspan="7">' +
+      (usersLoadFailed
+        ? emptyState('تعذر تحميل المستخدمين', 'تحقق من الاتصال ثم أعد المحاولة.') + '<button type="button" data-users-retry>إعادة المحاولة</button>'
+        : emptyState('جاري تحميل المستخدمين…', 'لحظات ويظهر فريق العمل.')) +
+      '</td></tr></tbody>';
+    $$('[data-users-retry]', table).forEach(b => b.onclick = () => { usersLoadFailed = false; fetchUsers(); });
+    return;
   }
   const q = ($('#userSearch').value || '').trim().toLowerCase();
   const list = (S.users || []).filter(u => !q || [u.name, u.username, u.phone, ROLES[u.role] || ''].join(' ').toLowerCase().includes(q));
