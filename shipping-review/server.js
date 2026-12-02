@@ -625,12 +625,36 @@ function send(res, code, obj) {
 }
 function err(res, code, msg) { send(res, code, { ok: false, error: msg }); }
 function readBody(req) { return new Promise((resolve, reject) => { let d = ''; req.on('data', c => { d += c; if (d.length > 12e6) reject(new Error('too large')); }); req.on('end', () => { try { resolve(d ? JSON.parse(d) : {}); } catch (e) { reject(e); } }); }); }
-async function sessionUser(req) {
-  const m = String(req.headers.cookie || '').match(/sid=([a-f0-9]+)/); if (!m) return null;
-  const hash = crypto.createHash('sha256').update(m[1]).digest('hex');
+function sessionToken(req) {
+  const m = String(req.headers.cookie || '').match(/sid=([a-f0-9]+)/);
+  return m ? m[1] : '';
+}
+function isHttpsRequest(req) {
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  return proto === 'https' || !!(req.socket && req.socket.encrypted);
+}
+/* كوكي دائم بعمر جلسة الخادم نفسه: كوكي بلا Max-Age يسقطه متصفح الهاتف عند إغلاق التبويب. */
+function sessionCookie(req, token, role) {
+  const maxAge = sessionHours(role) * 3600;
+  return 'sid=' + token + '; HttpOnly; Path=/; SameSite=Lax; Max-Age=' + maxAge + (isHttpsRequest(req) ? '; Secure' : '');
+}
+async function sessionUser(req, res) {
+  const token = sessionToken(req); if (!token) return null;
+  const hash = crypto.createHash('sha256').update(token).digest('hex');
   const s = await DB.get('SELECT * FROM sessions WHERE token_hash=? AND expires_at>?', [hash, nowIso()]);
   if (!s) return null;
-  return await DB.get('SELECT id,username,phone,name,role FROM users WHERE id=? AND active=1', [s.user_id]);
+  const user = await DB.get('SELECT id,username,phone,name,role FROM users WHERE id=? AND active=1', [s.user_id]);
+  if (!user) return null;
+  /* تجديد منزلق: نشاط المستخدم قبل منتصف العمر يمدّ الجلسة والكوكي، فلا تنقطع أثناء العمل. */
+  const durationMs = sessionHours(user.role) * 3600000;
+  const remainingMs = Date.parse(s.expires_at) - Date.now();
+  if (Number.isFinite(remainingMs) && remainingMs < durationMs / 2) {
+    const expires = new Date(Date.now() + durationMs).toISOString();
+    const upd = await DB.run('UPDATE sessions SET expires_at=? WHERE token_hash=? AND expires_at>?', [expires, hash, nowIso()]);
+    if (!upd.changes) return null;
+    if (res && !res.headersSent) res.setHeader('Set-Cookie', sessionCookie(req, token, user.role));
+  }
+  return user;
 }
 function requireRole(res, user, roles) { if (!user) { err(res, 401, 'سجل الدخول أولًا.'); return false; } if (!roles.includes(user.role)) { err(res, 403, 'صلاحية غير كافية لهذا الإجراء.'); return false; } return true; }
 function sessionHours(role) { return role === 'courier' ? 24 : 12; }
@@ -1008,13 +1032,14 @@ async function api(req, res, url) {
     const token = crypto.randomBytes(32).toString('hex');
     const expires = new Date(Date.now() + sessionHours(u.role) * 3600000).toISOString();
     await DB.run('INSERT INTO sessions(token_hash,user_id,expires_at) VALUES(?,?,?)', [crypto.createHash('sha256').update(token).digest('hex'), u.id, expires]);
-    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Set-Cookie': 'sid=' + token + '; HttpOnly; Path=/; SameSite=Lax' });
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Set-Cookie': sessionCookie(req, token, u.role) });
     return res.end(JSON.stringify({ ok: true, user: { id: u.id, username: u.username, name: u.name, role: u.role }, expires_at: expires }));
   }
-  const user = await sessionUser(req);
+  const user = await sessionUser(req, res);
   if (p === '/api/logout' && req.method === 'POST') {
-    const m = String(req.headers.cookie || '').match(/sid=([a-f0-9]+)/);
-    if (m) await DB.run('DELETE FROM sessions WHERE token_hash=?', [crypto.createHash('sha256').update(m[1]).digest('hex')]);
+    const token = sessionToken(req);
+    if (token) await DB.run('DELETE FROM sessions WHERE token_hash=?', [crypto.createHash('sha256').update(token).digest('hex')]);
+    res.setHeader('Set-Cookie', 'sid=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0' + (isHttpsRequest(req) ? '; Secure' : ''));
     return send(res, 200, { ok: true });
   }
   if (p === '/api/me') { if (!user) return err(res, 401, 'غير مسجل.'); return send(res, 200, { ok: true, user }); }

@@ -166,7 +166,7 @@ const ApiClient = {
     let lastErr = null;
     activeRequests++; updateGlobalProgress();
     try {
-      for (let attempt = 0; attempt < (retryable ? 2 : 1); attempt++) {
+      for (let attempt = 0; attempt < 2; attempt++) {
         const ctrl = new AbortController();
         const timer = setTimeout(() => ctrl.abort(), 20000);
         try {
@@ -176,7 +176,11 @@ const ApiClient = {
           if (res.ok && data.ok !== false) return data;
           const err = new Error(data.error || ('حدث خطأ أثناء الاتصال بالخادم.'));
           err.status = res.status;
-          if (res.status === 401 && sessionActive && path !== '/api/login') handleSessionExpired();
+          /* 401 عابر واحد لا يعني انتهاء الجلسة: أعد المحاولة بعد ثانية، ولا تُظهر الدخول إلا إن استمر. */
+          if (res.status === 401 && path !== '/api/login') {
+            if (attempt === 0) { lastErr = err; await new Promise(r => setTimeout(r, 1000)); continue; }
+            if (sessionActive) handleSessionExpired();
+          }
           if (retryable && [502, 503, 504].includes(res.status) && attempt === 0) { lastErr = err; await new Promise(r => setTimeout(r, 800)); continue; }
           throw err;
         } catch (e) {
