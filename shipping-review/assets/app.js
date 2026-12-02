@@ -300,7 +300,11 @@ function showModal(opts) {
     overlay.addEventListener('mousedown', e => { if (e.target === overlay) close(null); });
     confirmBtn.onclick = async () => {
       const values = {};
-      $$('input,select,textarea', overlay).forEach(el => { if (el.name) values[el.name] = el.type === 'checkbox' ? el.checked : el.value; });
+      $$('input,select,textarea', overlay).forEach(el => {
+        if (!el.name) return;
+        if (el.type === 'radio' && !el.checked) return;
+        values[el.name] = el.type === 'checkbox' ? el.checked : el.value;
+      });
       if (opts.validate) {
         const err = opts.validate(values, overlay);
         if (err) { errorBox.textContent = err; errorBox.hidden = false; return; }
@@ -1470,7 +1474,16 @@ async function scanReceive(code) {
     scanBusy = false;
   }
   const input = $('#scanCode');
-  if (input) { input.value = ''; input.focus(); }
+  if (input) {
+    input.value = '';
+    if (document.activeElement === input || !isInteractiveElement(document.activeElement)) input.focus();
+  }
+}
+function isInteractiveElement(el) {
+  return !!el && el !== document.body && (!!el.isContentEditable || (el.matches && el.matches('input,select,textarea,button,[contenteditable="true"]')));
+}
+function shouldFocusScan() {
+  return currentRoute === 'warehouse' && !isInteractiveElement(document.activeElement);
 }
 function renderWarehouse() {
   const listBox = $('#warehouseList');
@@ -1514,7 +1527,7 @@ function renderWarehouse() {
   preserveSelectValue($('#handoverSender'), (S.merchants || []).map(m => '<option value="' + m.id + '">' + esc(m.name) + '</option>').join(''));
   preserveSelectValue($('#receiptSender'), (S.merchants || []).map(m => '<option value="' + m.id + '">' + esc(m.name) + '</option>').join(''));
   const scanInput = $('#scanCode');
-  if (scanInput && document.activeElement !== scanInput && currentRoute === 'warehouse') setTimeout(() => scanInput.focus(), 30);
+  if (scanInput && shouldFocusScan()) setTimeout(() => { if (shouldFocusScan()) scanInput.focus(); }, 30);
 }
 
 function followupOrdersByStatus(status) { return (S.orders || []).filter(o => o.status === status); }
@@ -2391,7 +2404,10 @@ function bindEvents() {
     scanInput.addEventListener('keydown', e => {
       if (e.key === 'Enter') { e.preventDefault(); const code = scanInput.value.trim(); if (code) scanReceive(code); }
     });
-    scanInput.addEventListener('blur', () => { if (currentRoute === 'warehouse') setTimeout(() => { if (currentRoute === 'warehouse') scanInput.focus(); }, 50); });
+    scanInput.addEventListener('blur', e => {
+      if (currentRoute !== 'warehouse' || isInteractiveElement(e.relatedTarget)) return;
+      setTimeout(() => { if (shouldFocusScan()) scanInput.focus(); }, 50);
+    });
   }
   const receiptCodesEl = $('#receiptCodes');
   const receiptCounter = () => {

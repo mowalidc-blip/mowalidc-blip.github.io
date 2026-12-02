@@ -16,6 +16,8 @@ const isPg = !!DATABASE_URL;
 let sqlite = null;
 let pool = null;
 let initPromise = null;
+/* عند تغيير الجداول أو الفهارس أو الترحيلات يجب رفع هذه النسخة حتى تُعاد التهيئة مرة واحدة. */
+const SCHEMA_VERSION = '2026-12-02-init-lock-v1';
 
 function pgSql(sql) {
   // ترجمة ? إلى $n خارج النصوص المفردة فقط، حتى لا تُفسد علامة استفهام داخل قيمة نصية.
@@ -110,11 +112,12 @@ const SQLITE_FTS_SQL = [
      INSERT INTO orders_fts(rowid, code, customer_name, phone) VALUES (new.id, new.code, new.customer_name, new.phone); END`
 ];
 let ftsReady = false;
-async function setupSearchIndexes() {
+async function setupSearchIndexes(query) {
   if (isPg) {
+    const q = query || pool.query.bind(pool);
     try {
-      await pool.query('CREATE EXTENSION IF NOT EXISTS pg_trgm');
-      for (const ix of PG_SEARCH_INDEXES) await pool.query(ix);
+      await q('CREATE EXTENSION IF NOT EXISTS pg_trgm');
+      for (const ix of PG_SEARCH_INDEXES) await q(ix);
     } catch (e) { /* امتداد غير متاح على بعض الاستضافات: تبقى فهارس B-tree والبحث ILIKE يعمل */ }
     return;
   }
@@ -221,14 +224,15 @@ const CUSTODY_BACKFILL_SQL = `UPDATE orders SET custody_status = CASE
 const CUSTODY_SPLIT_SQL = `UPDATE orders SET custody_status = CASE WHEN status='postponed' THEN 'warehouse_postponed' ELSE 'warehouse_return_final' END
   WHERE custody_status='warehouse_return'`;
 
-async function migratePg() {
-  await pool.query('ALTER TABLE areas ADD COLUMN IF NOT EXISTS default_cod_amount DOUBLE PRECISION DEFAULT 0');
-  for (const [col, def] of ORDER_CUSTODY_COLUMNS) await pool.query('ALTER TABLE orders ADD COLUMN IF NOT EXISTS ' + col + ' ' + def);
-  for (const [col, def] of ORDER_FREEZE_COLUMNS) await pool.query('ALTER TABLE orders ADD COLUMN IF NOT EXISTS ' + col + ' ' + def.replace('REAL', 'DOUBLE PRECISION'));
-  for (const [col, def] of ORDER_ROUND8_COLUMNS) await pool.query('ALTER TABLE orders ADD COLUMN IF NOT EXISTS ' + col + ' ' + def.replace('REAL', 'DOUBLE PRECISION'));
-  await pool.query('ALTER TABLE merchant_statements ADD COLUMN IF NOT EXISTS payout_to_sender DOUBLE PRECISION DEFAULT 0');
-  await pool.query(FREEZE_BACKFILL_SQL);
-  await pool.query(`UPDATE orders SET
+async function migratePg(query) {
+  const q = query || pool.query.bind(pool);
+  await q('ALTER TABLE areas ADD COLUMN IF NOT EXISTS default_cod_amount DOUBLE PRECISION DEFAULT 0');
+  for (const [col, def] of ORDER_CUSTODY_COLUMNS) await q('ALTER TABLE orders ADD COLUMN IF NOT EXISTS ' + col + ' ' + def);
+  for (const [col, def] of ORDER_FREEZE_COLUMNS) await q('ALTER TABLE orders ADD COLUMN IF NOT EXISTS ' + col + ' ' + def.replace('REAL', 'DOUBLE PRECISION'));
+  for (const [col, def] of ORDER_ROUND8_COLUMNS) await q('ALTER TABLE orders ADD COLUMN IF NOT EXISTS ' + col + ' ' + def.replace('REAL', 'DOUBLE PRECISION'));
+  await q('ALTER TABLE merchant_statements ADD COLUMN IF NOT EXISTS payout_to_sender DOUBLE PRECISION DEFAULT 0');
+  await q(FREEZE_BACKFILL_SQL);
+  await q(`UPDATE orders SET
     frozen_courier_fee = ROUND((COALESCE(frozen_courier_fee_base,0) * COALESCE(multiplier,1))::numeric, 2)::double precision,
     frozen_office_service = CASE WHEN extra_bearer='company'
       THEN ROUND((COALESCE(frozen_courier_fee_base,0) + COALESCE(frozen_company_profit_base,0))::numeric, 2)::double precision
@@ -237,17 +241,17 @@ async function migratePg() {
       THEN ROUND((COALESCE(frozen_courier_fee_base,0) + COALESCE(frozen_company_profit_base,0) - COALESCE(frozen_courier_fee_base,0) * COALESCE(multiplier,1))::numeric, 2)::double precision
       ELSE ROUND(COALESCE(frozen_company_profit_base,0)::numeric, 2)::double precision END
     WHERE frozen_courier_fee IS NULL`);
-  await pool.query(CURRENT_TRIP_BACKFILL_SQL);
-  await pool.query("ALTER TABLE trips ADD COLUMN IF NOT EXISTS external_ref TEXT DEFAULT ''");
-  await pool.query(CUSTODY_BACKFILL_SQL);
-  await pool.query(CUSTODY_SPLIT_SQL);
-  const checks = await pool.query("SELECT conname, pg_get_constraintdef(oid) def FROM pg_constraint WHERE conrelid='users'::regclass AND contype='c'");
+  await q(CURRENT_TRIP_BACKFILL_SQL);
+  await q("ALTER TABLE trips ADD COLUMN IF NOT EXISTS external_ref TEXT DEFAULT ''");
+  await q(CUSTODY_BACKFILL_SQL);
+  await q(CUSTODY_SPLIT_SQL);
+  const checks = await q("SELECT conname, pg_get_constraintdef(oid) def FROM pg_constraint WHERE conrelid='users'::regclass AND contype='c'");
   const roleChecks = checks.rows.filter(r => /role/.test(r.def));
   if (!roleChecks.some(r => /warehouse/.test(r.def))) {
-    for (const r of roleChecks) await pool.query('ALTER TABLE users DROP CONSTRAINT "' + String(r.conname).replace(/"/g, '') + '"');
-    await pool.query("ALTER TABLE users ADD CONSTRAINT users_role_check CHECK(role IN ('manager','office','followup','courier','warehouse'))");
+    for (const r of roleChecks) await q('ALTER TABLE users DROP CONSTRAINT "' + String(r.conname).replace(/"/g, '') + '"');
+    await q("ALTER TABLE users ADD CONSTRAINT users_role_check CHECK(role IN ('manager','office','followup','courier','warehouse'))");
   }
-  for (const ix of INDEXES) await pool.query(ix);
+  for (const ix of INDEXES) await q(ix);
 }
 function migrateSqlite() {
   const areaCols = sqlite.prepare('PRAGMA table_info(areas)').all().map(c => c.name);
@@ -280,17 +284,45 @@ function migrateSqlite() {
   for (const ix of INDEXES) sqlite.exec(ix);
 }
 
+async function pgSchemaIsCurrent(query) {
+  try {
+    const r = await query("SELECT value FROM settings WHERE key='schema_version'");
+    return !!r.rows[0] && r.rows[0].value === SCHEMA_VERSION;
+  } catch (e) {
+    if (e && e.code === '42P01') return false;
+    throw e;
+  }
+}
+async function initPg() {
+  let Pool;
+  try { ({ Pool } = require('pg')); }
+  catch (e) { throw new Error('DATABASE_URL مضبوط لكن حزمة pg غير مثبتة. شغّل npm install قبل النشر.'); }
+  pool = new Pool({ connectionString: DATABASE_URL, max: 5 });
+  // مسار سريع للإقلاع البارد بعد اكتمال التهيئة: علامة النسخة لا تُكتب إلا بعد نجاح كل DDL.
+  if (await pgSchemaIsCurrent(pool.query.bind(pool))) return;
+  const client = await pool.connect();
+  const q = client.query.bind(client);
+  let locked = false;
+  try {
+    // قفل استشاري على مستوى مخطط الشركة يمنع تصادم CREATE TABLE/INDEX بين نسخ خادم متزامنة.
+    await q('SELECT pg_advisory_lock(hashtext(current_schema()), 20261202)');
+    locked = true;
+    if (await pgSchemaIsCurrent(q)) return;
+    await q(schemaSql());
+    await migratePg(q);
+    await setupSearchIndexes(q);
+    await q("INSERT INTO settings(key,value) VALUES('schema_version',$1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [SCHEMA_VERSION]);
+  } finally {
+    if (locked) { try { await q('SELECT pg_advisory_unlock(hashtext(current_schema()), 20261202)'); } catch (e) {} }
+    client.release();
+  }
+}
+
 async function init() {
   if (initPromise) return initPromise;
   initPromise = (async () => {
     if (isPg) {
-      let Pool;
-      try { ({ Pool } = require('pg')); }
-      catch (e) { throw new Error('DATABASE_URL مضبوط لكن حزمة pg غير مثبتة. شغّل npm install قبل النشر.'); }
-      pool = new Pool({ connectionString: DATABASE_URL, max: 5 });
-      await pool.query(schemaSql());
-      await migratePg();
-      await setupSearchIndexes();
+      await initPg();
     } else {
       const { DatabaseSync } = require('node:sqlite');
       fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
@@ -300,7 +332,12 @@ async function init() {
       migrateSqlite();
       await setupSearchIndexes();
     }
-  })();
+  })().catch(async e => {
+    initPromise = null;
+    sqlite = null;
+    if (pool) { const p = pool; pool = null; try { await p.end(); } catch (err) {} }
+    throw e;
+  });
   return initPromise;
 }
 
@@ -358,4 +395,4 @@ async function backupLocal() {
   return { provider: 'sqlite', dir, db: target };
 }
 
-module.exports = { init, all, get, run, insertId, exec, transaction, backupLocal, isPg, DB_PATH, pgSql, schemaSql, TABLES, INDEXES, PG_SEARCH_INDEXES, searchClause, get ftsReady() { return ftsReady; } };
+module.exports = { init, all, get, run, insertId, exec, transaction, backupLocal, isPg, DB_PATH, SCHEMA_VERSION, pgSql, schemaSql, TABLES, INDEXES, PG_SEARCH_INDEXES, searchClause, get ftsReady() { return ftsReady; } };

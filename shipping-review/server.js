@@ -29,29 +29,33 @@ async function ensureSeed() {
   if (seeded) return seeded;
   seeded = (async () => {
     await DB.init();
-    const n = await DB.get('SELECT COUNT(*) c FROM users');
-    if (!Number(n.c)) {
-      const ins = 'INSERT INTO users(username,phone,name,role,password_hash) VALUES(?,?,?,?,?)';
-      await DB.run(ins, ['manager', '01000000001', 'المدير', 'manager', hashPw(process.env.SEED_MANAGER_PASSWORD || 'manager123')]);
-      await DB.run(ins, ['office', '01000000002', 'المحاسب', 'office', hashPw('office123')]);
-      await DB.run(ins, ['followup', '01000000003', 'المتابعة', 'followup', hashPw('followup123')]);
-      await DB.run(ins, ['courier', '01000000004', 'المندوب التجريبي', 'courier', hashPw('courier123')]);
-      await DB.run(ins, ['courier2', '01000000005', 'مندوب ثانٍ', 'courier', hashPw('courier123')]);
-      await DB.run(ins, ['warehouse', '01000000006', 'أمين المخزن', 'warehouse', hashPw('warehouse123')]);
-    }
-    if (!Number((await DB.get('SELECT COUNT(*) c FROM areas')).c)) {
-      const a = 'INSERT INTO areas(name,courier_fee_base,company_profit_base) VALUES(?,?,?)';
-      await DB.run(a, ['القاهرة', 40, 25]); await DB.run(a, ['الجيزة', 45, 25]); await DB.run(a, ['الشرقية', 55, 30]); await DB.run(a, ['البحيرة', 60, 30]);
-    }
-    if (!Number((await DB.get('SELECT COUNT(*) c FROM merchants')).c)) {
-      await DB.run('INSERT INTO merchants(name,phone) VALUES(?,?)', ['راسل تجريبي أ', '01111111111']);
-      await DB.run('INSERT INTO merchants(name,phone) VALUES(?,?)', ['راسل تجريبي ب', '01222222222']);
-    }
-    for (const [k, v] of [['evasion_fee_mode', 'full'], ['return_charge', 'free'], ['postponed_policy', 'warehouse'], ['cash_shortage_policy', 'record']]) {
-      await DB.run('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO NOTHING', [k, v]);
-    }
-    await cleanupSessions();
-  })();
+    await DB.transaction(async () => {
+      // قفل معاملة على Postgres يمنع تكرار البذرة أو تصادم أسماء المستخدمين بين نسخ خادم باردة.
+      if (DB.isPg) await DB.run('SELECT pg_advisory_xact_lock(hashtext(current_schema()), 20261203)');
+      const n = await DB.get('SELECT COUNT(*) c FROM users');
+      if (!Number(n.c)) {
+        const ins = 'INSERT INTO users(username,phone,name,role,password_hash) VALUES(?,?,?,?,?) ON CONFLICT(username) DO NOTHING';
+        await DB.run(ins, ['manager', '01000000001', 'المدير', 'manager', hashPw(process.env.SEED_MANAGER_PASSWORD || 'manager123')]);
+        await DB.run(ins, ['office', '01000000002', 'المحاسب', 'office', hashPw('office123')]);
+        await DB.run(ins, ['followup', '01000000003', 'المتابعة', 'followup', hashPw('followup123')]);
+        await DB.run(ins, ['courier', '01000000004', 'المندوب التجريبي', 'courier', hashPw('courier123')]);
+        await DB.run(ins, ['courier2', '01000000005', 'مندوب ثانٍ', 'courier', hashPw('courier123')]);
+        await DB.run(ins, ['warehouse', '01000000006', 'أمين المخزن', 'warehouse', hashPw('warehouse123')]);
+      }
+      if (!Number((await DB.get('SELECT COUNT(*) c FROM areas')).c)) {
+        const a = 'INSERT INTO areas(name,courier_fee_base,company_profit_base) VALUES(?,?,?)';
+        await DB.run(a, ['القاهرة', 40, 25]); await DB.run(a, ['الجيزة', 45, 25]); await DB.run(a, ['الشرقية', 55, 30]); await DB.run(a, ['البحيرة', 60, 30]);
+      }
+      if (!Number((await DB.get('SELECT COUNT(*) c FROM merchants')).c)) {
+        await DB.run('INSERT INTO merchants(name,phone) VALUES(?,?)', ['راسل تجريبي أ', '01111111111']);
+        await DB.run('INSERT INTO merchants(name,phone) VALUES(?,?)', ['راسل تجريبي ب', '01222222222']);
+      }
+      for (const [k, v] of [['evasion_fee_mode', 'full'], ['return_charge', 'free'], ['postponed_policy', 'warehouse'], ['cash_shortage_policy', 'record']]) {
+        await DB.run('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO NOTHING', [k, v]);
+      }
+      await cleanupSessions();
+    });
+  })().catch(e => { seeded = null; throw e; });
   return seeded;
 }
 async function cleanupSessions() { await DB.run('DELETE FROM sessions WHERE expires_at<=?', [nowIso()]); }
