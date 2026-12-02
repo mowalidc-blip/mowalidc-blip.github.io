@@ -36,6 +36,8 @@
     </div>
     <div class="top-actions">
       <span id="syncBadge" class="sync-badge">—</span>
+      <span id="hybridBadge" class="sync-badge">—</span>
+      <button id="hybridSyncBtn" type="button" hidden>مزامنة فورية الآن</button>
       <button id="syncNow" type="button" class="primary">مزامنة الآن</button>
       <button id="logoutBtn" type="button">خروج</button>
     </div>
@@ -172,13 +174,23 @@
           </select>
           <select id="senderFilter"><option value="">كل الرواسل</option></select>
           <select id="areaFilter"><option value="">كل المناطق</option></select>
+          <select id="custodyFilter" aria-label="مكان الشحنة">
+            <option value="">كل أماكن العهدة</option>
+            <option value="awaiting_pickup">بانتظار الاستلام من الراسل</option>
+            <option value="warehouse_ready">بالمخزن جاهز للتوزيع</option>
+            <option value="with_courier">عهدة مندوب</option>
+            <option value="warehouse_return">بالمخزن مرتجع بانتظار الراسل</option>
+            <option value="closed">مقفول</option>
+          </select>
           <label class="check"><input id="warehousePendingFilter" type="checkbox"> بانتظار استلام المخزن فقط</label>
+          <label class="check"><input id="archiveFilter" type="checkbox"> بحث الأرشيف (كل الفترات)</label>
           <button id="clearOrderFilters" type="button">مسح الفلاتر</button>
           <span id="ordersCount" class="muted"></span>
         </div>
         <div class="inline-form">
           <select id="bulkCourier"></select>
-          <button id="assignBulk" type="button" class="primary">إنشاء رحلة وإسناد المحدد</button>
+          <textarea id="bulkCodes" rows="2" placeholder="أو الصق أكواد الشحنات هنا (سطر أو فاصلة بين كل كود)"></textarea>
+          <button id="assignBulk" type="button" class="primary">إنشاء رحلة وإسناد المحدد أو الأكواد</button>
           <span id="selectedCount" class="muted"></span>
         </div>
         <div class="table-wrap"><table id="ordersTable" class="responsive-table"></table></div>
@@ -228,6 +240,7 @@
           <button id="closeStatementCarry" type="button">إغلاق وترحيل الرصيد</button>
           <button id="closeStatementCollect" type="button">إغلاق وتحصيل الرصيد السالب</button>
           <button id="printStatement" type="button">طباعة الكشف</button>
+          <button id="downloadStatementXlsx" type="button">تنزيل كشف XLSX</button>
         </div>
         <div id="statementBox" class="report"></div>
       </section>
@@ -236,13 +249,28 @@
     <section id="warehouseView" class="view" hidden>
       <section class="card">
         <h3>الفرز واستلام الطرود</h3>
-        <p class="muted">هذه الشاشة لاستلام المرتجعات والمؤجلات وباقي التسليم الجزئي والبدائل فقط، دون أسعار أو كشوف حساب.</p>
+        <p class="muted">امسح الكود أو اكتبه ثم اضغط Enter؛ الاستلام فوري مع تنبيه صوتي وبصري. الشاشة لاستلام الشحنات من الرواسل والطرود الراجعة فقط، دون أسعار أو كشوف حساب.</p>
+        <div id="scanBox" class="scan-box">
+          <label for="scanCode">كود الشحنة</label>
+          <input id="scanCode" type="text" inputmode="text" autocomplete="off" placeholder="امسح أو اكتب الكود ثم Enter">
+          <p id="scanResult" class="scan-result" aria-live="polite"></p>
+        </div>
+        <div id="warehouseAlerts"></div>
         <div class="filters">
           <input id="warehouseSearch" type="search" placeholder="ابحث بالكود أو العميل أو الهاتف أو الراسل">
           <span id="warehouseCount" class="muted"></span>
         </div>
         <div id="warehouseChips" class="chips"></div>
+        <h4>بانتظار الاستلام من الراسل</h4>
+        <div id="intakeList"></div>
+        <h4>طرود راجعة بانتظار الاستلام بالمخزن</h4>
         <div id="warehouseList"></div>
+        <h4>تسليم مرتجعات للراسل</h4>
+        <div class="filters">
+          <select id="handoverSender" aria-label="الراسل"></select>
+          <button type="button" id="handoverBtn">إذن تسليم المرتجعات وإغلاق العهدة</button>
+        </div>
+        <div id="handoverResult"></div>
       </section>
     </section>
 

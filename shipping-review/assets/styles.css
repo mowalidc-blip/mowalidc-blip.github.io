@@ -203,3 +203,9 @@ tr:last-child td{border-bottom:0}
   .print-doc th,.print-doc td{border:1px solid #000;padding:6px;text-align:right}
   .print-doc footer{margin-top:36px;display:flex;justify-content:space-between;gap:20px}
 }
+.scan-box{border:2px solid var(--border,#ccc);border-radius:12px;padding:14px;margin:12px 0}
+.scan-box input{width:100%;font-size:1.4rem;padding:12px;text-align:center}
+.scan-result{font-size:1.1rem;font-weight:700;min-height:1.4em;margin:8px 0 0}
+.scan-ok{border-color:#1a9e54;background:rgba(26,158,84,.12)}
+.scan-dup{border-color:#d9a400;background:rgba(217,164,0,.14)}
+.scan-err{border-color:#c62828;background:rgba(198,40,40,.12)}

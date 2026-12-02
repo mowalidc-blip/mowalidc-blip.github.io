@@ -35,8 +35,11 @@ const TABLES = [
   ['login_attempts', `ip TEXT PRIMARY KEY, failures INTEGER DEFAULT 0, window_started_at TEXT DEFAULT '', blocked_until TEXT DEFAULT '', updated_at TEXT DEFAULT CURRENT_TIMESTAMP`],
   ['merchants', `id PK, name TEXT NOT NULL, phone TEXT DEFAULT '', opening_balance REAL DEFAULT 0, created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
   ['areas', `id PK, name TEXT NOT NULL, courier_fee_base REAL DEFAULT 0, company_profit_base REAL DEFAULT 0, default_cod_amount REAL DEFAULT 0`],
-  ['orders', `id PK, code TEXT UNIQUE NOT NULL, merchant_id INTEGER REFERENCES merchants(id), customer_name TEXT DEFAULT '', phone TEXT DEFAULT '', address TEXT DEFAULT '', area_id INTEGER REFERENCES areas(id), cod_amount REAL DEFAULT 0, actual_collected_amount REAL DEFAULT 0, status TEXT DEFAULT 'new', multiplier REAL DEFAULT 1, extra_bearer TEXT DEFAULT 'sender', is_exchange INTEGER DEFAULT 0, exchange_received INTEGER DEFAULT 0, warehouse_received INTEGER DEFAULT 0, postpone_count INTEGER DEFAULT 0, partial_desc TEXT DEFAULT '', partial_photo TEXT DEFAULT '', settled INTEGER DEFAULT 0, settled_in_trip_id INTEGER, statement_id INTEGER, version INTEGER DEFAULT 1, created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP`],
-  ['trips', `id PK, courier_user_id INTEGER NOT NULL REFERENCES users(id), status TEXT DEFAULT 'active', cash_received REAL, cash_shortage REAL DEFAULT 0, close_requested_by TEXT DEFAULT '', close_requested_at TEXT DEFAULT '', closed_by TEXT DEFAULT '', closed_at TEXT DEFAULT '', edited_after_close INTEGER DEFAULT 0, edit_count INTEGER DEFAULT 0, last_edited_by TEXT DEFAULT '', last_edited_at TEXT DEFAULT '', last_edit_reason TEXT DEFAULT '', treasury_diff_total REAL DEFAULT 0, created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
+  ['orders', `id PK, code TEXT UNIQUE NOT NULL, merchant_id INTEGER REFERENCES merchants(id), customer_name TEXT DEFAULT '', phone TEXT DEFAULT '', address TEXT DEFAULT '', area_id INTEGER REFERENCES areas(id), cod_amount REAL DEFAULT 0, actual_collected_amount REAL DEFAULT 0, status TEXT DEFAULT 'new', multiplier REAL DEFAULT 1, extra_bearer TEXT DEFAULT 'sender', is_exchange INTEGER DEFAULT 0, exchange_received INTEGER DEFAULT 0, warehouse_received INTEGER DEFAULT 0, postpone_count INTEGER DEFAULT 0, partial_desc TEXT DEFAULT '', partial_photo TEXT DEFAULT '', settled INTEGER DEFAULT 0, settled_in_trip_id INTEGER, statement_id INTEGER, custody_status TEXT DEFAULT 'awaiting_pickup', custody_since TEXT DEFAULT '', intake_batch_id INTEGER, received_at TEXT DEFAULT '', returned_at TEXT DEFAULT '', handover_id INTEGER, handed_to_sender_at TEXT DEFAULT '', external_ref TEXT DEFAULT '', version INTEGER DEFAULT 1, created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP`],
+  ['intake_batches', `id PK, merchant_id INTEGER REFERENCES merchants(id), source_name TEXT DEFAULT '', expected_count INTEGER DEFAULT 0, created_by TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
+  ['return_handovers', `id PK, merchant_id INTEGER NOT NULL REFERENCES merchants(id), order_count INTEGER DEFAULT 0, codes_json TEXT DEFAULT '[]', created_by TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
+  ['cloud_events', `id PK, event_id TEXT UNIQUE, type TEXT DEFAULT '', external_ref TEXT DEFAULT '', courier_username TEXT DEFAULT '', payload_json TEXT DEFAULT '{}', created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
+  ['trips', `id PK, courier_user_id INTEGER NOT NULL REFERENCES users(id), status TEXT DEFAULT 'active', cash_received REAL, cash_shortage REAL DEFAULT 0, close_requested_by TEXT DEFAULT '', close_requested_at TEXT DEFAULT '', closed_by TEXT DEFAULT '', closed_at TEXT DEFAULT '', edited_after_close INTEGER DEFAULT 0, edit_count INTEGER DEFAULT 0, last_edited_by TEXT DEFAULT '', last_edited_at TEXT DEFAULT '', last_edit_reason TEXT DEFAULT '', treasury_diff_total REAL DEFAULT 0, external_ref TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
   ['trip_orders', `id PK, trip_id INTEGER NOT NULL REFERENCES trips(id), order_id INTEGER NOT NULL REFERENCES orders(id), attempt_no INTEGER DEFAULT 1, assigned_at TEXT DEFAULT CURRENT_TIMESTAMP, result_status TEXT DEFAULT '', closed_at TEXT DEFAULT '', UNIQUE(trip_id, order_id)`],
   ['evasion_requests', `id PK, order_id INTEGER NOT NULL REFERENCES orders(id), trip_id INTEGER, courier_user_id INTEGER, location_text TEXT DEFAULT '', lat REAL, lng REAL, gps INTEGER DEFAULT 0, photo_path TEXT DEFAULT '', photo_name TEXT DEFAULT '', status TEXT DEFAULT 'pending', reviewed_by TEXT DEFAULT '', reviewed_at TEXT DEFAULT '', reject_target TEXT DEFAULT 'postponed', created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
   ['courier_ledger', `id PK, courier_user_id INTEGER NOT NULL, trip_id INTEGER, amount REAL NOT NULL, reason TEXT DEFAULT '', order_code TEXT DEFAULT '', created_by TEXT DEFAULT '', settled_by_trip_id INTEGER, created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
@@ -73,8 +76,61 @@ const INDEXES = [
   'CREATE INDEX IF NOT EXISTS idx_audit_entity ON audit_logs(entity, entity_id)',
   'CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_logs(action)',
   'CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at)',
-  'CREATE INDEX IF NOT EXISTS idx_sync_exceptions_open ON sync_exceptions(status, trip_id)'
+  'CREATE INDEX IF NOT EXISTS idx_sync_exceptions_open ON sync_exceptions(status, trip_id)',
+  'CREATE INDEX IF NOT EXISTS idx_orders_custody ON orders(custody_status, custody_since)',
+  'CREATE INDEX IF NOT EXISTS idx_orders_custody_merchant ON orders(merchant_id, custody_status)',
+  'CREATE INDEX IF NOT EXISTS idx_orders_intake_batch ON orders(intake_batch_id)',
+  'CREATE INDEX IF NOT EXISTS idx_orders_customer ON orders(customer_name)',
+  'CREATE INDEX IF NOT EXISTS idx_orders_recent ON orders(created_at, id)'
 ];
+
+/* فهارس بحث نصي لحجم آلاف الشحنات يوميًا:
+   Postgres: pg_trgm + GIN على الكود والاسم والهاتف فيسرّع ILIKE الجزئي.
+   SQLite: FTS5 بمجزّئ trigram (أقرب بديل) مع مشغلات مزامنة، وبحث MATCH عند توفره. */
+const PG_SEARCH_INDEXES = [
+  'CREATE INDEX IF NOT EXISTS idx_orders_code_trgm ON orders USING GIN (code gin_trgm_ops)',
+  'CREATE INDEX IF NOT EXISTS idx_orders_customer_trgm ON orders USING GIN (customer_name gin_trgm_ops)',
+  'CREATE INDEX IF NOT EXISTS idx_orders_phone_trgm ON orders USING GIN (phone gin_trgm_ops)'
+];
+const SQLITE_FTS_SQL = [
+  "CREATE VIRTUAL TABLE IF NOT EXISTS orders_fts USING fts5(code, customer_name, phone, content='orders', content_rowid='id', tokenize='trigram')",
+  `CREATE TRIGGER IF NOT EXISTS orders_fts_ai AFTER INSERT ON orders BEGIN
+     INSERT INTO orders_fts(rowid, code, customer_name, phone) VALUES (new.id, new.code, new.customer_name, new.phone); END`,
+  `CREATE TRIGGER IF NOT EXISTS orders_fts_ad AFTER DELETE ON orders BEGIN
+     INSERT INTO orders_fts(orders_fts, rowid, code, customer_name, phone) VALUES ('delete', old.id, old.code, old.customer_name, old.phone); END`,
+  `CREATE TRIGGER IF NOT EXISTS orders_fts_au AFTER UPDATE OF code, customer_name, phone ON orders BEGIN
+     INSERT INTO orders_fts(orders_fts, rowid, code, customer_name, phone) VALUES ('delete', old.id, old.code, old.customer_name, old.phone);
+     INSERT INTO orders_fts(rowid, code, customer_name, phone) VALUES (new.id, new.code, new.customer_name, new.phone); END`
+];
+let ftsReady = false;
+async function setupSearchIndexes() {
+  if (isPg) {
+    try {
+      await pool.query('CREATE EXTENSION IF NOT EXISTS pg_trgm');
+      for (const ix of PG_SEARCH_INDEXES) await pool.query(ix);
+    } catch (e) { /* امتداد غير متاح على بعض الاستضافات: تبقى فهارس B-tree والبحث ILIKE يعمل */ }
+    return;
+  }
+  try {
+    for (const sql of SQLITE_FTS_SQL) sqlite.exec(sql);
+    const ftsCount = sqlite.prepare('SELECT COUNT(*) c FROM orders_fts').get().c;
+    const ordCount = sqlite.prepare('SELECT COUNT(*) c FROM orders').get().c;
+    if (Number(ftsCount) !== Number(ordCount)) sqlite.exec("INSERT INTO orders_fts(orders_fts) VALUES('rebuild')");
+    ftsReady = true;
+  } catch (e) { ftsReady = false; }
+}
+/* شرط بحث نصي سريع: FTS5 MATCH على SQLite عند توفره، وإلا ILIKE/LIKE (مسرّع بـ GIN على Postgres). */
+function searchClause(q) {
+  const term = String(q || '').trim();
+  if (!term) return null;
+  if (!isPg && ftsReady && term.replace(/\s+/g, '').length >= 3 && !/[%_]/.test(term)) {
+    const phrase = '"' + term.replace(/"/g, '""') + '"';
+    return { sql: 'id IN (SELECT rowid FROM orders_fts WHERE orders_fts MATCH ?)', params: [phrase] };
+  }
+  const pat = '%' + term.replace(/[\\%_]/g, ch => '\\' + ch) + '%';
+  const op = isPg ? ' ILIKE ?' : ' LIKE ?';
+  return { sql: '(code' + op + " ESCAPE '\\' OR customer_name" + op + " ESCAPE '\\' OR phone" + op + " ESCAPE '\\')", params: [pat, pat, pat] };
+}
 
 function schemaSql() {
   const pk = isPg ? 'INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY' : 'INTEGER PRIMARY KEY AUTOINCREMENT';
@@ -84,8 +140,32 @@ function schemaSql() {
 }
 
 /* ترحيلات قواعد قائمة: CREATE TABLE IF NOT EXISTS لا يضيف أعمدة ولا يحدّث قيود CHECK. */
+const ORDER_CUSTODY_COLUMNS = [
+  ['custody_status', "TEXT DEFAULT 'awaiting_pickup'"],
+  ['custody_since', "TEXT DEFAULT ''"],
+  ['intake_batch_id', 'INTEGER'],
+  ['received_at', "TEXT DEFAULT ''"],
+  ['returned_at', "TEXT DEFAULT ''"],
+  ['handover_id', 'INTEGER'],
+  ['handed_to_sender_at', "TEXT DEFAULT ''"],
+  ['external_ref', "TEXT DEFAULT ''"]
+];
+/* استنتاج العهدة للشحنات القائمة قبل جولة الحجم من حالتها الحالية، حتى لا تظهر راكدة بلا مكان. */
+const CUSTODY_BACKFILL_SQL = `UPDATE orders SET custody_status = CASE
+    WHEN settled=1 AND status IN ('returned','postponed','partial','cancelled','evasion') AND warehouse_received=1 THEN 'warehouse_return'
+    WHEN status='delivered' AND is_exchange=1 AND exchange_received=0 THEN 'with_courier'
+    WHEN status='delivered' THEN 'closed'
+    WHEN status IN ('returned','postponed','partial','cancelled','evasion') AND warehouse_received=1 THEN 'warehouse_return'
+    WHEN status IN ('returned','postponed','partial','cancelled','evasion','withCourier') THEN 'with_courier'
+    ELSE 'awaiting_pickup' END,
+  custody_since = CASE WHEN custody_since='' OR custody_since IS NULL THEN created_at ELSE custody_since END
+  WHERE custody_since='' OR custody_since IS NULL`;
+
 async function migratePg() {
   await pool.query('ALTER TABLE areas ADD COLUMN IF NOT EXISTS default_cod_amount DOUBLE PRECISION DEFAULT 0');
+  for (const [col, def] of ORDER_CUSTODY_COLUMNS) await pool.query('ALTER TABLE orders ADD COLUMN IF NOT EXISTS ' + col + ' ' + def);
+  await pool.query("ALTER TABLE trips ADD COLUMN IF NOT EXISTS external_ref TEXT DEFAULT ''");
+  await pool.query(CUSTODY_BACKFILL_SQL);
   const checks = await pool.query("SELECT conname, pg_get_constraintdef(oid) def FROM pg_constraint WHERE conrelid='users'::regclass AND contype='c'");
   const roleChecks = checks.rows.filter(r => /role/.test(r.def));
   if (!roleChecks.some(r => /warehouse/.test(r.def))) {
@@ -97,6 +177,11 @@ async function migratePg() {
 function migrateSqlite() {
   const areaCols = sqlite.prepare('PRAGMA table_info(areas)').all().map(c => c.name);
   if (!areaCols.includes('default_cod_amount')) sqlite.exec('ALTER TABLE areas ADD COLUMN default_cod_amount REAL DEFAULT 0');
+  const orderCols = sqlite.prepare('PRAGMA table_info(orders)').all().map(c => c.name);
+  for (const [col, def] of ORDER_CUSTODY_COLUMNS) if (!orderCols.includes(col)) sqlite.exec('ALTER TABLE orders ADD COLUMN ' + col + ' ' + def);
+  const tripCols = sqlite.prepare('PRAGMA table_info(trips)').all().map(c => c.name);
+  if (!tripCols.includes('external_ref')) sqlite.exec("ALTER TABLE trips ADD COLUMN external_ref TEXT DEFAULT ''");
+  sqlite.exec(CUSTODY_BACKFILL_SQL);
   const usersSql = (sqlite.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='users'").get() || {}).sql || '';
   if (!usersSql.includes('warehouse')) {
     // SQLite لا يعدّل CHECK في مكانه؛ يُعاد بناء جدول users مع إيقاف FK مؤقتًا (sessions تشير إليه).
@@ -122,6 +207,7 @@ async function init() {
       pool = new Pool({ connectionString: DATABASE_URL, max: 5 });
       await pool.query(schemaSql());
       await migratePg();
+      await setupSearchIndexes();
     } else {
       const { DatabaseSync } = require('node:sqlite');
       fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
@@ -129,6 +215,7 @@ async function init() {
       sqlite.exec('PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;');
       sqlite.exec(schemaSql());
       migrateSqlite();
+      await setupSearchIndexes();
     }
   })();
   return initPromise;
@@ -188,4 +275,4 @@ async function backupLocal() {
   return { provider: 'sqlite', dir, db: target };
 }
 
-module.exports = { init, all, get, run, insertId, exec, transaction, backupLocal, isPg, DB_PATH, pgSql, schemaSql, TABLES, INDEXES };
+module.exports = { init, all, get, run, insertId, exec, transaction, backupLocal, isPg, DB_PATH, pgSql, schemaSql, TABLES, INDEXES, PG_SEARCH_INDEXES, searchClause, get ftsReady() { return ftsReady; } };
