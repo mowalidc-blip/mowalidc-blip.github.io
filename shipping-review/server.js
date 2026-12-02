@@ -2111,7 +2111,9 @@ async function api(req, res, url) {
         await storeIdempotent(scope, idemKey, user, hash, response);
         return send(res, 200, response);
       }
-      if (trip.status !== 'awaiting_close') return err(res, 400, 'الرحلة ليست بانتظار التقفيلة.');
+      const tripOrderCount = (await DB.get('SELECT COUNT(*) c FROM trip_orders WHERE trip_id=?', [tid])).c;
+      const emptyActive = trip.status === 'active' && Number(tripOrderCount) === 0;
+      if (trip.status !== 'awaiting_close' && !emptyActive) return err(res, 400, 'الرحلة ليست بانتظار التقفيلة.');
       let hybridGate = 'not_configured';
       if (hybridConfigured()) {
         try { await hybridCloseGate(tid); hybridGate = 'pulled_and_locked'; }
@@ -2131,7 +2133,7 @@ async function api(req, res, url) {
       let applied = false;
       await DB.transaction(async () => {
         // حارس ذري: طلبان متوازيان لا يمر منهما إلا واحد، فلا تتكرر قيود العجز/التسوية.
-        const upd = await DB.run("UPDATE trips SET status='closed', closed_by=?, closed_at=CURRENT_TIMESTAMP, cash_received=?, cash_shortage=? WHERE id=? AND status='awaiting_close'", [user.name, cashReceived, Math.max(shortage, 0), tid]);
+        const upd = await DB.run("UPDATE trips SET status='closed', closed_by=?, closed_at=CURRENT_TIMESTAMP, cash_received=?, cash_shortage=? WHERE id=? AND status IN ('awaiting_close','active')", [user.name, cashReceived, Math.max(shortage, 0), tid]);
         applied = upd.changes === 1;
         if (!applied) return;
         await DB.run('UPDATE trip_orders SET closed_at=CURRENT_TIMESTAMP WHERE trip_id=?', [tid]);

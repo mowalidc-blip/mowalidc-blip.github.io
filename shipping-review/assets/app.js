@@ -521,6 +521,8 @@ async function load() {
     const boot = await ApiClient.get('/api/boot');
     const prevOrders = S && S.user && S.user.role === 'courier' ? S.orders : null;
     S = normalizeBoot(boot);
+    usersFetchTried = false;
+    if (!allowedRoutes().includes(currentRoute)) currentRoute = routeFromHash() && allowedRoutes().includes(routeFromHash()) ? routeFromHash() : homeRoute();
     if (prevOrders) S.orders = prevOrders;
     sessionActive = true;
     await saveMirror();
@@ -688,6 +690,7 @@ function render() {
   $('#userLine').textContent = u.name + ' — ' + (ROLES[u.role] || 'مستخدم');
   if (!allowedRoutes().includes(currentRoute)) currentRoute = homeRoute();
   showRoute(currentRoute, { keepScroll: true, skipFetch: true });
+  loadRouteData(currentRoute).then(() => renderRouteSections(currentRoute));
   refreshPendingCount();
   refreshActionStates();
 }
@@ -942,8 +945,9 @@ function updateTripControls() {
   showBtn.disabled = !trip;
   printBtn.disabled = !previewForTrip;
   cancelBtn.disabled = !trip || trip.status !== 'awaiting_close' || blocked;
-  closeBtn.disabled = !trip || trip.status !== 'awaiting_close' || !previewForTrip || !!hasBlockers || blocked;
-  closeBtn.title = !trip ? 'اختر رحلة أولًا.' : trip.status === 'closed' ? 'الرحلة مقفولة نهائيًا.' : trip.status !== 'awaiting_close' ? 'الإغلاق النهائي بعد طلب المندوب للتقفيلة.' : !previewForTrip ? 'اعرض معاينة التقفيلة أولًا.' : hasBlockers ? 'توجد موانع قبل الإغلاق النهائي.' : blocked ? 'الإغلاق النهائي يحتاج اتصالًا وجلسة نشطة.' : '';
+  const emptyTrip = previewForTrip && !(lastPreview.preview.orders || []).length;
+  closeBtn.disabled = !trip || (trip.status !== 'awaiting_close' && !emptyTrip) || !previewForTrip || !!hasBlockers || blocked;
+  closeBtn.title = !trip ? 'اختر رحلة أولًا.' : trip.status === 'closed' ? 'الرحلة مقفولة نهائيًا.' : trip.status !== 'awaiting_close' && !emptyTrip ? 'الإغلاق النهائي بعد طلب المندوب للتقفيلة.' : !previewForTrip ? 'اعرض معاينة التقفيلة أولًا.' : hasBlockers ? 'توجد موانع قبل الإغلاق النهائي.' : blocked ? 'الإغلاق النهائي يحتاج اتصالًا وجلسة نشطة.' : '';
   cancelBtn.title = trip && trip.status === 'closed' ? 'الرحلة مقفولة نهائيًا.' : '';
 }
 async function showClosing(btn) {
@@ -2086,7 +2090,7 @@ function bindEvents() {
         const r = await ApiClient.post('/api/orders/bulk-assign', body);
         selectedOrders.clear();
         if ($('#bulkCodes')) $('#bulkCodes').value = '';
-        toast('أُسندت ' + r.assigned + ' شحنة للرحلة ' + r.trip_id + '.' + rejectedText(r.rejected) + (r.missing_codes && r.missing_codes.length ? ' أكواد غير موجودة: ' + r.missing_codes.join('، ') + '.' : ''), !r.assigned);
+        toast(r.assigned ? 'أُسندت ' + r.assigned + ' شحنة للرحلة ' + r.trip_id + '.' + rejectedText(r.rejected) : 'لم تُسند أي شحنة.' + rejectedText(r.rejected) + (r.missing_codes && r.missing_codes.length ? ' أكواد غير موجودة: ' + r.missing_codes.join('، ') + '.' : ''), !r.assigned);
         await load();
       }, { loadingText: 'جاري الإسناد الجماعي…' });
     } catch (err) { toast(err.message, true); }
