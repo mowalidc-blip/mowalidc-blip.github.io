@@ -179,7 +179,8 @@ const ApiClient = {
           /* 401 عابر واحد لا يعني انتهاء الجلسة: أعد المحاولة بعد ثانية، ولا تُظهر الدخول إلا إن استمر. */
           if (res.status === 401 && path !== '/api/login') {
             if (attempt === 0) { lastErr = err; await new Promise(r => setTimeout(r, 1000)); continue; }
-            if (sessionActive) handleSessionExpired();
+            /* حالة المزامنة ليست دليلًا على انتهاء جلسة المستخدم؛ لا تُظهر إعادة الدخول بسببها أبدًا. */
+            if (sessionActive && path !== '/api/hybrid/status') handleSessionExpired();
           }
           if (retryable && [502, 503, 504].includes(res.status) && attempt === 0) { lastErr = err; await new Promise(r => setTimeout(r, 800)); continue; }
           throw err;

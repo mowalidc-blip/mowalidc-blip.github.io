@@ -1057,8 +1057,10 @@ async function api(req, res, url) {
     res.writeHead(200, { 'Content-Type': name.endsWith('.png') ? 'image/png' : 'image/jpeg', 'Cache-Control': 'private, no-store' });
     return res.end(buf);
   }
-  /* نقاط السحابة الهجينة: مصادقة بمفتاح الشركة فقط، بلا جلسة مستخدم. */
-  if (p.startsWith('/api/hybrid/') && SYNC_ROLE === 'cloud') {
+  /* نقاط السحابة الهجينة: مصادقة بمفتاح الشركة فقط، بلا جلسة مستخدم.
+     الاستثناء الوحيد /api/hybrid/status: نقطة حالة للواجهة بجلسة مستخدم عادية،
+     حتى لا يتحول رفض مفتاح الشركة إلى «انتهت الجلسة» عند مستخدم مسجل. */
+  if (p.startsWith('/api/hybrid/') && SYNC_ROLE === 'cloud' && !(p === '/api/hybrid/status' && req.method === 'GET')) {
     if (!companyKeyOk(req)) return err(res, 401, 'مفتاح شركة غير صالح.');
     if (p === '/api/hybrid/push' && req.method === 'POST') {
       const b = await readBody(req);
