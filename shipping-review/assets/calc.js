@@ -459,12 +459,19 @@
     return 'عُدّلت بعد الإغلاق (' + (trip.editCount || 0) + ' تعديل) — آخر تعديل ' + (trip.lastEditedAt || '') + ' بواسطة ' + (trip.lastEditedBy || '') + (trip.lastEditReason ? ' | السبب: ' + trip.lastEditReason : '') + diff;
   }
 
+  function statementDisplayStatus(o) {
+    if ((o.incident_scope || o.incidentScope) === 'warehouse' && ((o.incident_type || o.incidentType) === 'lost' || (o.incident_type || o.incidentType) === 'damaged')) return o.incident_type || o.incidentType;
+    return o.status;
+  }
+
   function merchantStatementRows(orders) {
     return orders.map(function (o) {
       var m = computeOrderMoney(o, o.area);
+      var displayStatus = statementDisplayStatus(o);
       return {
         code: o.code || '',
-        status: STATUSES[o.status] || o.status || '',
+        status: STATUSES[displayStatus] || displayStatus || '',
+        display_status: displayStatus || '',
         cod_amount: m.cod_amount,
         actual_collected_amount: m.actual_collected_amount,
         office_service_fee: m.office_charged,

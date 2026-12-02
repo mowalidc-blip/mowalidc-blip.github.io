@@ -305,6 +305,11 @@ function reasonFieldsOf(payload, user) {
   if (!v.ok) return v;
   return { ok: true, code: v.code, note: v.note, at: custodySqlStamp(), by: user ? user.name : '' };
 }
+/* حالة العرض في كشف الراسل: الحادثة المخزنية تظهر مفقود/تالف دون تغيير حالة الشحنة الداخلية. */
+function statementDisplayStatus(o) {
+  if (o.incident_scope === 'warehouse' && (o.incident_type === 'lost' || o.incident_type === 'damaged')) return o.incident_type;
+  return o.status;
+}
 function orderNotesText(o) {
   const parts = [];
   if (o.status_reason_code) parts.push('السبب: ' + (C.statusReasonLabel(o.status_reason_code) || o.status_reason_code) + (o.status_reason_note ? ' — ' + o.status_reason_note : ''));
@@ -2561,7 +2566,7 @@ async function api(req, res, url) {
         o.money.cod_amount,
         o.money.office_charged,
         o.money.merchant_net,
-        STATUS_AR[o.status] || o.status,
+        STATUS_AR[statementDisplayStatus(o)] || statementDisplayStatus(o),
         orderNotesText(o)
       ]);
     });
@@ -2608,7 +2613,7 @@ async function api(req, res, url) {
     // الكشف يسوّي الحالات المالية المنتهية فقط؛ المؤجلة تبقى قابلة لإعادة الإرسال ولا تُختم SETTLED.
     // التسليم المكتبي يدخل الكشف كتحصيل مكتبي دون رحلة مندوب.
     const rowsRaw = await orderRowsBatch(await DB.all("SELECT * FROM orders WHERE merchant_id=? AND (settled_in_trip_id IS NOT NULL OR delivery_channel='office' OR (incident_scope='warehouse' AND incident_type<>'')) AND statement_id IS NULL AND (status IN ('delivered','partial','evasion','returned','cancelled','lost','damaged') OR (incident_scope='warehouse' AND incident_type<>'')) ORDER BY id", [mid]));
-    const rows = rowsRaw.map(o => ({ code: o.code, status: o.status, delivery_channel: o.delivery_channel || 'courier', created_at: o.created_at, cod_amount: o.money.cod_amount, actual_collected_amount: o.money.actual_collected_amount, office_service_fee: o.money.office_charged, multiplier: o.money.multiplier, merchant_net: o.money.merchant_net, status_reason_code: o.status_reason_code || '', status_reason_label: o.status_reason_label || '', status_reason_note: o.status_reason_note || '', notes: orderNotesText(o), incident_type: o.incident_type || '', incident_bearer: o.incident_bearer || '', incident_scope: o.incident_scope || '', compensation: o.money.compensation || 0 }));
+    const rows = rowsRaw.map(o => ({ code: o.code, status: o.status, display_status: statementDisplayStatus(o), delivery_channel: o.delivery_channel || 'courier', created_at: o.created_at, cod_amount: o.money.cod_amount, actual_collected_amount: o.money.actual_collected_amount, office_service_fee: o.money.office_charged, multiplier: o.money.multiplier, merchant_net: o.money.merchant_net, status_reason_code: o.status_reason_code || '', status_reason_label: o.status_reason_label || '', status_reason_note: o.status_reason_note || '', notes: orderNotesText(o), incident_type: o.incident_type || '', incident_bearer: o.incident_bearer || '', incident_scope: o.incident_scope || '', compensation: o.money.compensation || 0 }));
     const periodNet = C.round2(rows.reduce((s, r) => s + r.merchant_net, 0));
     const closing = C.round2(merchant.opening_balance + periodNet);
     if (stmtMatch[2] === 'statement') {
