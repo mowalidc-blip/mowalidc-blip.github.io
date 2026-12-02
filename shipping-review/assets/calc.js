@@ -405,8 +405,16 @@
     return { dupCodes: dupCodes, dupPhones: dupPhones };
   }
 
+  /* قفل المسح المزدوج: نفس الكود خلال نافذة قصيرة يُتجاهل بهدوء (مسح متكرر من القارئ). */
+  function shouldIgnoreScan(lastCode, lastAt, code, now, windowMs) {
+    var c = String(code || '').trim();
+    if (!c || !lastCode || !lastAt) return false;
+    return String(lastCode).trim() === c && (now - lastAt) < (windowMs || 2000) && (now - lastAt) >= 0;
+  }
+
   var api = {
     STATUSES: STATUSES, ROLES: ROLES, num: num, round2: round2, normalizePhone: normalizePhone,
+    shouldIgnoreScan: shouldIgnoreScan,
     computeOrderMoney: computeOrderMoney, isParcelAccounted: isParcelAccounted, warehouseParcels: warehouseParcels,
     tripClosing: tripClosing, markTripEditedAfterClose: markTripEditedAfterClose, tripEditBadge: tripEditBadge,
     merchantStatementRows: merchantStatementRows, findDuplicates: findDuplicates, mergeCourierRouteOrder: mergeCourierRouteOrder,

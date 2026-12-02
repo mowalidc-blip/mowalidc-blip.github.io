@@ -108,8 +108,9 @@ async function hybridBuildPush() {
   const decisionsSince = await setting('hybrid_decisions_since');
   const decisions = await DB.all(`SELECT e.status decision, e.reviewed_by, o.id order_id FROM evasion_requests e JOIN orders o ON o.id=e.order_id
     WHERE e.status IN ('approved','rejected') AND e.reviewed_at>?`, [decisionsSince || '']);
-  let wipes = [];
-  try { wipes = JSON.parse(await setting('hybrid_pending_wipes') || '[]'); } catch { wipes = []; }
+  let archives = [];
+  try { archives = JSON.parse(await setting('hybrid_pending_archives') || '[]'); } catch { archives = []; }
+  try { JSON.parse(await setting('hybrid_pending_wipes') || '[]').forEach(r => { if (!archives.includes(r)) archives.push(r); }); } catch {}
   return {
     couriers,
     areas,
@@ -121,7 +122,7 @@ async function hybridBuildPush() {
       route_order: o.route_order, status: o.status, custody_status: o.custody_status
     })),
     decisions: decisions.map(d => ({ order_external_ref: 'ord-' + d.order_id, decision: d.decision, decided_by: d.reviewed_by })),
-    wipes
+    archives
   };
 }
 /* سحب من السحابة: أحداث المندوب تُطبق محليًا بنفس محرك المزامنة، والصور تُنسخ لجهاز المكتب. */
@@ -165,7 +166,7 @@ async function hybridSyncNow() {
   const pushRes = await cloudFetch('/api/hybrid/push', { method: 'POST', body: payload });
   await setSetting('hybrid_last_push_at', custodySqlStamp());
   await setSetting('hybrid_decisions_since', custodySqlStamp());
-  if (payload.wipes && payload.wipes.length) await setSetting('hybrid_pending_wipes', '[]');
+  if (payload.archives && payload.archives.length) { await setSetting('hybrid_pending_archives', '[]'); await setSetting('hybrid_pending_wipes', '[]'); }
   await setSetting('hybrid_last_sync_at', custodySqlStamp());
   await setSetting('hybrid_last_error', '');
   return { pull: pull1, push: pushRes };
@@ -177,14 +178,16 @@ async function hybridCloseGate(tripId) {
   await cloudFetch('/api/hybrid/lock-trip', { method: 'POST', body: { trip_external_ref: 'trip-' + tripId } });
   return { gated: true };
 }
-async function hybridQueueWipe(tripId) {
+/* بعد التقفيلة المحلية تُؤرشف الرحلة على السحابة 48 ساعة بدل مسحها فورًا، حتى تصل
+   الحركات المتأخرة من هواتف المناديب وتفرغ صناديقهم ثم تتحول لاستثناءات محليًا. */
+async function hybridQueueArchive(tripId) {
   if (!hybridConfigured()) return;
-  let wipes = [];
-  try { wipes = JSON.parse(await setting('hybrid_pending_wipes') || '[]'); } catch { wipes = []; }
+  let archives = [];
+  try { archives = JSON.parse(await setting('hybrid_pending_archives') || '[]'); } catch { archives = []; }
   const ref = 'trip-' + tripId;
-  if (!wipes.includes(ref)) wipes.push(ref);
-  await setSetting('hybrid_pending_wipes', JSON.stringify(wipes));
-  try { await cloudFetch('/api/hybrid/wipe', { method: 'POST', body: { trip_external_refs: [ref] } }); await setSetting('hybrid_pending_wipes', JSON.stringify(wipes.filter(w => w !== ref))); } catch { /* تُمسح عند المزامنة التالية */ }
+  if (!archives.includes(ref)) archives.push(ref);
+  await setSetting('hybrid_pending_archives', JSON.stringify(archives));
+  try { await cloudFetch('/api/hybrid/archive-trip', { method: 'POST', body: { trip_external_refs: [ref] } }); await setSetting('hybrid_pending_archives', JSON.stringify(archives.filter(w => w !== ref))); } catch { /* تُؤرشف عند المزامنة التالية */ }
 }
 /* مسح رحلة من السحابة: أوردراتها وطلبات تهربها وأحداثها والرحلة نفسها. */
 async function cloudWipeTrip(tripRow) {
@@ -207,9 +210,16 @@ async function cloudWipeTrip(tripRow) {
   });
   return orderIds.length;
 }
+const CLOUD_ARCHIVE_HOURS = 48;
+async function cloudArchiveTrip(tripRow) {
+  if (!tripRow || tripRow.status === 'closed_archived') return 0;
+  const closedAt = tripRow.closed_at || custodySqlStamp();
+  const r = await DB.run("UPDATE trips SET status='closed_archived', closed_at=? WHERE id=? AND status<>'closed_archived'", [closedAt, tripRow.id]);
+  return r.changes;
+}
 async function cloudCleanupExpired() {
-  const cutoff = custodySqlStamp(new Date(Date.now() - 24 * 3600 * 1000));
-  const old = await DB.all("SELECT * FROM trips WHERE status='closed' AND closed_at!='' AND closed_at<?", [cutoff]);
+  const cutoff = custodySqlStamp(CLOUD_ARCHIVE_HOURS * 3600 * 1000);
+  const old = await DB.all("SELECT * FROM trips WHERE status IN ('closed_archived','closed') AND closed_at!='' AND closed_at<?", [cutoff]);
   for (const t of old) await cloudWipeTrip(t);
   return old.length;
 }
@@ -231,6 +241,16 @@ if (SYNC_ROLE === 'office') {
       await setSetting('last_daily_backup', dayDir);
     } catch {}
   }, 60 * 60 * 1000).unref?.();
+}
+/* إشعارات محلية لحظية SSE على الشبكة الداخلية فقط (خادم المكتب): مسح المخزن يحدّث
+   شاشة المحاسب فورًا دون أي Polling سحابي. على السحابة لا تعمل النقطة أصلًا. */
+const sseClients = new Set();
+function broadcastLocal(type, data) {
+  if (SYNC_ROLE !== 'office' || !sseClients.size) return;
+  const frame = 'data: ' + JSON.stringify({ type, ...(data || {}), at: nowIso() }) + '\n\n';
+  for (const client of [...sseClients]) {
+    try { client.res.write(frame); } catch { sseClients.delete(client); }
+  }
 }
 async function audit(user, action, entity, entityId, before, after, reason) {
   await DB.run('INSERT INTO audit_logs(user_id,user_name,action,entity,entity_id,before_json,after_json,reason) VALUES(?,?,?,?,?,?,?,?)',
@@ -358,9 +378,25 @@ const CUSTODY_LABELS = {
   awaiting_pickup: 'بانتظار الاستلام من الراسل',
   warehouse_ready: 'بالمخزن جاهز للتوزيع',
   with_courier: 'عهدة مندوب',
-  warehouse_return: 'بالمخزن مرتجع بانتظار الراسل',
+  warehouse_postponed: 'بالمخزن — مؤجل لإعادة التوزيع',
+  warehouse_return_final: 'بالمخزن — مرتجع نهائي للراسل',
+  warehouse_return: 'بالمخزن — مرتجع نهائي للراسل',
   closed: 'مقفول'
 };
+/* العهدة العائدة منقسمة: المؤجل يعود للتوزيع، والنهائي (مرتجع/ملغي/باقي جزئي/تهرب/بديل)
+   يعود للراسل بإذن تسليم. الخلط بينهما كان يسلّم المؤجلة للراسل بالخطأ. */
+const FINAL_RETURN_STATUSES = ['returned', 'cancelled', 'partial', 'evasion'];
+function returnedCustodyFor(o) {
+  if (!o) return 'warehouse_return_final';
+  if (o.status === 'postponed') return 'warehouse_postponed';
+  return 'warehouse_return_final';
+}
+function isFinalReturnCustody(o) {
+  if (!o || o.status === 'postponed') return false;
+  if (o.custody_status === 'warehouse_return_final') return true;
+  if (o.custody_status === 'warehouse_return') return FINAL_RETURN_STATUSES.includes(o.status) || (o.status === 'delivered' && o.is_exchange);
+  return false;
+}
 function custodyAgeHours(o, nowMs) {
   const raw = o.custody_since || o.created_at || '';
   if (!raw) return 0;
@@ -370,8 +406,8 @@ function custodyAgeHours(o, nowMs) {
 }
 function custodyAlert(o, nowMs) {
   const age = custodyAgeHours(o, nowMs);
-  if (o.custody_status === 'warehouse_return' && age > 72) return 'return_overdue';
-  if (['awaiting_pickup', 'warehouse_ready', 'with_courier'].includes(o.custody_status)) {
+  if (isFinalReturnCustody(o) && age > 72) return 'return_overdue';
+  if (['awaiting_pickup', 'warehouse_ready', 'with_courier', 'warehouse_postponed'].includes(o.custody_status)) {
     if (age > 48) return 'stale_red';
     if (age > 24) return 'stale_yellow';
   }
@@ -416,12 +452,12 @@ async function custodyAlerts() {
   const h48 = custodySqlStamp(48 * 3600000);
   const h72 = custodySqlStamp(72 * 3600000);
   const since = "CASE WHEN custody_since='' OR custody_since IS NULL THEN created_at ELSE custody_since END";
-  const staleScope = "custody_status IN ('awaiting_pickup','warehouse_ready','with_courier')";
+  const staleScope = "custody_status IN ('awaiting_pickup','warehouse_ready','with_courier','warehouse_postponed')";
   const [byCustody, staleYellow, staleRed, returnOverdue, batches] = await Promise.all([
     DB.all('SELECT custody_status, COUNT(*) c FROM orders GROUP BY custody_status'),
     DB.get('SELECT COUNT(*) c FROM orders WHERE ' + staleScope + ' AND ' + since + '<=? AND ' + since + '>?', [h24, h48]),
     DB.get('SELECT COUNT(*) c FROM orders WHERE ' + staleScope + ' AND ' + since + '<=?', [h48]),
-    DB.get("SELECT COUNT(*) c FROM orders WHERE custody_status='warehouse_return' AND " + since + '<=?', [h72]),
+    DB.get("SELECT COUNT(*) c FROM orders WHERE custody_status IN ('warehouse_return_final','warehouse_return') AND status<>'postponed' AND " + since + '<=?', [h72]),
     DB.all(`SELECT b.id, b.merchant_id, b.source_name, b.expected_count, b.created_at,
       COUNT(o.id) received_count
       FROM intake_batches b LEFT JOIN orders o ON o.intake_batch_id=b.id AND o.custody_status<>'awaiting_pickup'
@@ -751,7 +787,7 @@ async function applyOfficeWarehouse(user, payload) {
   if (!raw) return { status: 'conflict', reason: 'شحنة غير موجودة على السيرفر.' };
   if (raw.settled) return { status: 'conflict', reason: 'الشحنة مُسوّاة ماليًا على السيرفر.' };
   if (!isWarehousePending(raw)) return { status: 'applied', result: { order_id: oid, duplicate: true } };
-  await DB.run('UPDATE orders SET warehouse_received=1, exchange_received=CASE WHEN ? THEN 1 ELSE exchange_received END, custody_status=?, custody_since=?, returned_at=?, version=version+1, updated_at=CURRENT_TIMESTAMP WHERE id=?', [payload.exchange || (raw.is_exchange && raw.status === 'delivered') ? 1 : 0, 'warehouse_return', custodySqlStamp(), custodySqlStamp(), oid]);
+  await DB.run('UPDATE orders SET warehouse_received=1, exchange_received=CASE WHEN ? THEN 1 ELSE exchange_received END, custody_status=?, custody_since=?, returned_at=?, version=version+1, updated_at=CURRENT_TIMESTAMP WHERE id=?', [payload.exchange || (raw.is_exchange && raw.status === 'delivered') ? 1 : 0, returnedCustodyFor(raw), custodySqlStamp(), custodySqlStamp(), oid]);
   await audit(user, 'sync.warehouse_receive', 'order', oid, null, { exchange: !!payload.exchange });
   return { status: 'applied', result: { order_id: oid } };
 }
@@ -780,6 +816,18 @@ async function applySyncOperation(user, op) {
   let outcome;
   const event = { event_id: eventId, action, order_id: orderId, trip_id: tripId, base_version: baseVersion };
   try {
+    /* على السحابة: حركة متأخرة لرحلة مقفولة/مؤرشفة تُقبل لتفريغ صندوق المندوب وتُسجل
+       كحدث سحابي، دون أي مساس بحالة الشحنة أو مالها؛ المكتب يحولها لاستثناء عند السحب. */
+    if (SYNC_ROLE === 'cloud' && user.role === 'courier' && ['courier.status', 'order.status', 'courier.partial', 'order.partial', 'courier.evasion', 'order.evasion', 'courier.request_close', 'trip.request_close'].includes(action)) {
+      let lateTrip = tripId ? await DB.get('SELECT * FROM trips WHERE id=?', [tripId]) : null;
+      if (!lateTrip && orderId) lateTrip = await DB.get('SELECT tr.* FROM trip_orders t JOIN trips tr ON tr.id=t.trip_id WHERE t.order_id=? ORDER BY t.id DESC LIMIT 1', [orderId]);
+      if (lateTrip && lateTrip.courier_user_id === user.id && ['locked', 'closed', 'closed_archived'].includes(lateTrip.status)) {
+        outcome = { status: 'applied', trip_id: lateTrip.id, result: { order_id: orderId, archived_late: true, trip_status: lateTrip.status } };
+        await DB.run('INSERT INTO sync_operations(client_op_id,event_id,user_id,kind,action,order_id,trip_id,base_version,status,result_json,client_created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+          [eventId, eventId, user.id, action, action, orderId, lateTrip.id, baseVersion, 'applied', JSON.stringify(outcome.result), String(op.client_created_at || '')]);
+        return { event_id: eventId, client_op_id: eventId, status: 'applied', result: outcome.result, reason: '' };
+      }
+    }
     if (action === 'courier.status' || action === 'order.status') {
       outcome = user.role !== 'courier' ? { status: 'exception', reason: 'حركة مندوب من حساب غير مندوب.', trip_id: tripId } : await applyCourierStatus(user, payload, event);
     } else if (action === 'courier.partial' || action === 'order.partial') {
@@ -1019,7 +1067,7 @@ async function api(req, res, url) {
           if (!courier) continue;
           let row = await DB.get('SELECT * FROM trips WHERE external_ref=?', [t.external_ref]);
           if (!row) { const id = await DB.insertId('INSERT INTO trips(courier_user_id,status,external_ref) VALUES(?,?,?)', [courier.id, t.status === 'awaiting_close' ? 'awaiting_close' : 'active', t.external_ref]); row = { id, status: 'active' }; }
-          else if (row.status !== 'locked' && row.status !== 'closed') await DB.run('UPDATE trips SET status=? WHERE id=?', [t.status === 'awaiting_close' ? 'awaiting_close' : 'active', row.id]);
+          else if (!['locked', 'closed', 'closed_archived'].includes(row.status)) await DB.run('UPDATE trips SET status=? WHERE id=?', [t.status === 'awaiting_close' ? 'awaiting_close' : 'active', row.id]);
           tripByRef.set(t.external_ref, row.id);
           counts.trips++;
         }
@@ -1051,9 +1099,9 @@ async function api(req, res, url) {
           counts.decisions++;
         }
       });
-      for (const ref of b.wipes || []) {
+      for (const ref of [...(b.archives || []), ...(b.wipes || [])]) {
         const t = await DB.get('SELECT * FROM trips WHERE external_ref=?', [ref]);
-        if (t) { await cloudWipeTrip(t); counts.wiped++; }
+        if (t) { await cloudArchiveTrip(t); counts.wiped++; }
       }
       return send(res, 200, { ok: true, counts });
     }
@@ -1076,21 +1124,34 @@ async function api(req, res, url) {
       const b = await readBody(req);
       const t = await DB.get('SELECT * FROM trips WHERE external_ref=?', [b.trip_external_ref || '']);
       if (!t) return err(res, 404, 'رحلة غير موجودة على السحابة.');
-      await DB.run("UPDATE trips SET status='locked' WHERE id=? AND status!='closed'", [t.id]);
+      await DB.run("UPDATE trips SET status='locked' WHERE id=? AND status NOT IN ('closed','closed_archived')", [t.id]);
       return send(res, 200, { ok: true, locked: true });
     }
-    if (p === '/api/hybrid/wipe' && req.method === 'POST') {
+    if ((p === '/api/hybrid/archive-trip' || p === '/api/hybrid/wipe') && req.method === 'POST') {
       const b = await readBody(req);
-      let wiped = 0;
+      let archived = 0;
       for (const ref of b.trip_external_refs || []) {
         const t = await DB.get('SELECT * FROM trips WHERE external_ref=?', [ref]);
-        if (t) { await cloudWipeTrip(t); wiped++; }
+        if (t) { await cloudArchiveTrip(t); archived++; }
       }
-      return send(res, 200, { ok: true, wiped });
+      return send(res, 200, { ok: true, archived, wiped: archived });
     }
     return err(res, 404, 'نقطة مزامنة غير موجودة.');
   }
   if (!user) return err(res, 401, 'سجل الدخول أولًا.');
+
+  if (p === '/api/events' && req.method === 'GET') {
+    if (SYNC_ROLE !== 'office') return err(res, 404, 'الإشعارات المحلية تعمل على خادم المكتب فقط.');
+    if (!requireRole(res, user, ['manager', 'office', 'warehouse', 'followup'])) return;
+    res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
+    res.write('data: ' + JSON.stringify({ type: 'hello', at: nowIso() }) + '\n\n');
+    const client = { res, userId: user.id };
+    sseClients.add(client);
+    const heartbeat = setInterval(() => { try { res.write(': ping\n\n'); } catch {} }, 25000);
+    heartbeat.unref?.();
+    req.on('close', () => { clearInterval(heartbeat); sseClients.delete(client); });
+    return;
+  }
 
   if (p === '/api/hybrid/status' && req.method === 'GET') {
     if (!requireRole(res, user, ['office', 'manager', 'followup'])) return;
@@ -1152,7 +1213,9 @@ async function api(req, res, url) {
         awaiting_pickup: counts.awaiting_pickup || 0,
         warehouse_ready: counts.warehouse_ready || 0,
         with_courier: counts.with_courier || 0,
-        warehouse_return: counts.warehouse_return || 0,
+        warehouse_postponed: counts.warehouse_postponed || 0,
+        warehouse_return_final: (counts.warehouse_return_final || 0) + (counts.warehouse_return || 0),
+        warehouse_return: (counts.warehouse_return_final || 0) + (counts.warehouse_return || 0),
         closed: counts.closed || 0,
         stale_yellow: alerts.stale_yellow,
         stale_red: alerts.stale_red,
@@ -1165,6 +1228,7 @@ async function api(req, res, url) {
         intake_shortages: alerts.intake_shortages
       },
       daily,
+      events_enabled: SYNC_ROLE === 'office',
       storage_driver: storage.DRIVER, database: DB.isPg ? 'postgres' : 'sqlite'
     });
   }
@@ -1307,9 +1371,9 @@ async function api(req, res, url) {
     if (url.searchParams.get('warehouse_pending') === '1') where.push(WAREHOUSE_PENDING_SQL);
     const stale = url.searchParams.get('stale');
     const sinceExpr = "CASE WHEN custody_since='' OR custody_since IS NULL THEN created_at ELSE custody_since END";
-    if (stale === 'yellow') { where.push("custody_status IN ('awaiting_pickup','warehouse_ready','with_courier') AND " + sinceExpr + '<=? AND ' + sinceExpr + '>?'); params.push(custodySqlStamp(24 * 3600000), custodySqlStamp(48 * 3600000)); }
-    if (stale === 'red') { where.push("custody_status IN ('awaiting_pickup','warehouse_ready','with_courier') AND " + sinceExpr + '<=?'); params.push(custodySqlStamp(48 * 3600000)); }
-    if (stale === 'return') { where.push("custody_status='warehouse_return' AND " + sinceExpr + '<=?'); params.push(custodySqlStamp(72 * 3600000)); }
+    if (stale === 'yellow') { where.push("custody_status IN ('awaiting_pickup','warehouse_ready','with_courier','warehouse_postponed') AND " + sinceExpr + '<=? AND ' + sinceExpr + '>?'); params.push(custodySqlStamp(24 * 3600000), custodySqlStamp(48 * 3600000)); }
+    if (stale === 'red') { where.push("custody_status IN ('awaiting_pickup','warehouse_ready','with_courier','warehouse_postponed') AND " + sinceExpr + '<=?'); params.push(custodySqlStamp(48 * 3600000)); }
+    if (stale === 'return') { where.push("custody_status IN ('warehouse_return_final','warehouse_return') AND status<>'postponed' AND " + sinceExpr + '<=?'); params.push(custodySqlStamp(72 * 3600000)); }
     if (url.searchParams.get('created_from')) { where.push('created_at>=?'); params.push(url.searchParams.get('created_from')); }
     else if (!scope.archive && user.role !== 'warehouse' && user.role !== 'courier') { where.push('created_at>=?'); params.push(scope.fromSql); }
     if (url.searchParams.get('created_to')) { where.push('created_at<?'); params.push(url.searchParams.get('created_to')); }
@@ -1333,7 +1397,8 @@ async function api(req, res, url) {
     const params = [];
     if (mode === 'intake') where.push("custody_status='awaiting_pickup'");
     else if (mode === 'ready') where.push("custody_status='warehouse_ready'");
-    else if (mode === 'return_handover') where.push("custody_status='warehouse_return'");
+    else if (mode === 'return_handover') where.push("custody_status IN ('warehouse_return_final','warehouse_return') AND status<>'postponed'");
+    else if (mode === 'postponed') where.push("custody_status='warehouse_postponed'");
     else where.push(WAREHOUSE_PENDING_SQL);
     if (url.searchParams.get('status')) { where.push('status=?'); params.push(url.searchParams.get('status')); }
     if (url.searchParams.get('merchant_id')) { where.push('merchant_id=?'); params.push(Number(url.searchParams.get('merchant_id'))); }
@@ -1375,7 +1440,8 @@ async function api(req, res, url) {
     const byId = new Map(rows.map(r => [r.id, r]));
     const results = [];
     const intakeIds = [];
-    const returnIds = [];
+    const postponedIds = [];
+    const finalIds = [];
     const seenKeys = new Set();
     const classify = (key, o) => {
       if (!o) { results.push({ key, result: 'error', message: 'كود غير موجود في النظام.' }); return; }
@@ -1383,8 +1449,12 @@ async function api(req, res, url) {
       const isIntake = o.custody_status === 'awaiting_pickup';
       const isReturn = isWarehousePending(o);
       if ((mode === 'intake' || mode === 'auto') && isIntake) { intakeIds.push(o.id); results.push({ key, code: o.code, result: 'received_intake', message: 'استُلمت من الراسل وأصبحت جاهزة للتوزيع.' }); return; }
-      if ((mode === 'return' || mode === 'auto') && isReturn) { returnIds.push(o.id); results.push({ key, code: o.code, result: 'received_return', message: 'استُلم الطرد العائد بالمخزن.' }); return; }
-      if (o.custody_status === 'warehouse_ready' || o.custody_status === 'warehouse_return' || (o.warehouse_received && !isWarehousePending(o))) {
+      if ((mode === 'return' || mode === 'auto') && isReturn) {
+        if (o.status === 'postponed') { postponedIds.push(o.id); results.push({ key, code: o.code, result: 'received_return', message: 'استُلم المؤجل بالمخزن لإعادة التوزيع.' }); }
+        else { finalIds.push(o.id); results.push({ key, code: o.code, result: 'received_return', message: 'استُلم المرتجع النهائي بالمخزن بانتظار الراسل.' }); }
+        return;
+      }
+      if (o.custody_status === 'warehouse_ready' || o.custody_status === 'warehouse_postponed' || o.custody_status === 'warehouse_return_final' || o.custody_status === 'warehouse_return' || (o.warehouse_received && !isWarehousePending(o))) {
         results.push({ key, code: o.code, result: 'duplicate', message: 'مستلمة من قبل؛ لم يتغير شيء.' }); return;
       }
       results.push({ key, code: o.code, result: 'error', message: 'العهدة الحالية لا تقبل هذا الاستلام: ' + (CUSTODY_LABELS[o.custody_status] || o.custody_status) + '.' });
@@ -1398,15 +1468,16 @@ async function api(req, res, url) {
           await DB.run("UPDATE orders SET custody_status='warehouse_ready', custody_since=?, received_at=?, version=version+1, updated_at=CURRENT_TIMESTAMP WHERE id IN (" + placeholders(chunk.length) + ") AND custody_status='awaiting_pickup'", [custodySqlStamp(), custodySqlStamp(), ...chunk]);
         }
       }
-      if (returnIds.length) {
-        for (let i = 0; i < returnIds.length; i += 400) {
-          const chunk = returnIds.slice(i, i + 400);
-          await DB.run("UPDATE orders SET warehouse_received=1, exchange_received=CASE WHEN status='delivered' AND is_exchange=1 THEN 1 ELSE exchange_received END, custody_status='warehouse_return', custody_since=?, returned_at=?, version=version+1, updated_at=CURRENT_TIMESTAMP WHERE id IN (" + placeholders(chunk.length) + ")", [custodySqlStamp(), custodySqlStamp(), ...chunk]);
+      for (const [ids, custody] of [[postponedIds, 'warehouse_postponed'], [finalIds, 'warehouse_return_final']]) {
+        for (let i = 0; i < ids.length; i += 400) {
+          const chunk = ids.slice(i, i + 400);
+          await DB.run("UPDATE orders SET warehouse_received=1, exchange_received=CASE WHEN status='delivered' AND is_exchange=1 THEN 1 ELSE exchange_received END, custody_status='" + custody + "', custody_since=?, returned_at=?, version=version+1, updated_at=CURRENT_TIMESTAMP WHERE id IN (" + placeholders(chunk.length) + ")", [custodySqlStamp(), custodySqlStamp(), ...chunk]);
         }
       }
     });
-    await audit(user, 'warehouse.receive_bulk', 'order', '', null, { mode, intake: intakeIds.length, returns: returnIds.length, total: results.length });
+    await audit(user, 'warehouse.receive_bulk', 'order', '', null, { mode, intake: intakeIds.length, postponed: postponedIds.length, returns: finalIds.length, total: results.length });
     const received = results.filter(r => r.result === 'received_intake' || r.result === 'received_return').length;
+    if (received) broadcastLocal('warehouse.received', { received, intake: intakeIds.length, postponed: postponedIds.length, returns: finalIds.length, by: user.name });
     return send(res, 200, { ok: true, mode, received, duplicates: results.filter(r => r.result === 'duplicate').length, errors: results.filter(r => r.result === 'error').length, results });
   }
 
@@ -1421,7 +1492,8 @@ async function api(req, res, url) {
     if (!merchant) return err(res, 404, 'راسل غير موجود.');
     const codes = parseCodeList(b.codes || '');
     const ids = Array.isArray(b.order_ids) ? b.order_ids.map(Number).filter(n => Number.isFinite(n) && n > 0) : [];
-    const where = ["merchant_id=?", "custody_status='warehouse_return'"];
+    /* إذن التسليم للمرتجعات النهائية فقط؛ المؤجلة لإعادة التوزيع لا تدخله أبدًا. */
+    const where = ["merchant_id=?", "custody_status IN ('warehouse_return_final','warehouse_return')", "status<>'postponed'"];
     const params = [merchantId];
     if (codes.length) { where.push('code IN (' + placeholders(codes.length) + ')'); params.push(...codes); }
     if (ids.length) { where.push('id IN (' + placeholders(ids.length) + ')'); params.push(...ids); }
@@ -1434,10 +1506,11 @@ async function api(req, res, url) {
       const rowIds = rows.map(r => r.id);
       for (let i = 0; i < rowIds.length; i += 400) {
         const chunk = rowIds.slice(i, i + 400);
-        await DB.run("UPDATE orders SET custody_status='closed', custody_since=?, handover_id=?, handed_to_sender_at=?, version=version+1, updated_at=CURRENT_TIMESTAMP WHERE id IN (" + placeholders(chunk.length) + ") AND custody_status='warehouse_return'", [custodySqlStamp(), handoverId, custodySqlStamp(), ...chunk]);
+        await DB.run("UPDATE orders SET custody_status='closed', custody_since=?, handover_id=?, handed_to_sender_at=?, version=version+1, updated_at=CURRENT_TIMESTAMP WHERE id IN (" + placeholders(chunk.length) + ") AND custody_status IN ('warehouse_return_final','warehouse_return') AND status<>'postponed'", [custodySqlStamp(), handoverId, custodySqlStamp(), ...chunk]);
       }
     });
     await audit(user, 'warehouse.return_handover', 'merchant', merchantId, null, { handover_id: handoverId, count: rows.length });
+    broadcastLocal('warehouse.handover', { merchant_id: merchantId, count: rows.length, by: user.name });
     return send(res, 200, { ok: true, handover_id: handoverId, merchant, count: rows.length, codes: rows.map(r => r.code), orders: await warehouseRowsBatch(rows) });
   }
 
@@ -1687,7 +1760,7 @@ async function api(req, res, url) {
     if (kind === 'warehouse') {
       if (!requireRole(res, user, ['warehouse', 'manager'])) return;
       if (!isWarehousePending(raw)) return send(res, 200, { ok: true, duplicate: true, warehouse_received: !!raw.warehouse_received, exchange_received: !!raw.exchange_received });
-      await DB.run('UPDATE orders SET warehouse_received=1, exchange_received=CASE WHEN ? THEN 1 ELSE exchange_received END, custody_status=?, custody_since=?, returned_at=?, version=version+1, updated_at=CURRENT_TIMESTAMP WHERE id=?', [b.exchange || (raw.is_exchange && raw.status === 'delivered') ? 1 : 0, 'warehouse_return', custodySqlStamp(), custodySqlStamp(), oid]);
+      await DB.run('UPDATE orders SET warehouse_received=1, exchange_received=CASE WHEN ? THEN 1 ELSE exchange_received END, custody_status=?, custody_since=?, returned_at=?, version=version+1, updated_at=CURRENT_TIMESTAMP WHERE id=?', [b.exchange || (raw.is_exchange && raw.status === 'delivered') ? 1 : 0, returnedCustodyFor(raw), custodySqlStamp(), custodySqlStamp(), oid]);
       await audit(user, 'order.warehouse_receive', 'order', oid, null, b);
       return send(res, 200, { ok: true });
     }
@@ -1853,6 +1926,7 @@ async function api(req, res, url) {
     if (kind === 'request-close') {
       if (user.role === 'courier' && trip.courier_user_id !== user.id) return err(res, 403, 'ليست رحلتك.');
       if (!['courier', 'office', 'manager'].includes(user.role)) return err(res, 403, 'صلاحية غير كافية.');
+      if (SYNC_ROLE === 'cloud' && ['locked', 'closed', 'closed_archived'].includes(trip.status)) return send(res, 200, { ok: true, archived_late: true, trip_status: trip.status });
       if (trip.status !== 'active') return err(res, 400, 'الرحلة ليست نشطة.');
       await DB.run("UPDATE trips SET status='awaiting_close', close_requested_by=?, close_requested_at=CURRENT_TIMESTAMP WHERE id=?", [user.name, tid]);
       await audit(user, 'trip.request_close', 'trip', tid, null, null);
@@ -1916,7 +1990,7 @@ async function api(req, res, url) {
       const response = { ok: true, summary: await closingFor(tid), cash_shortage: Math.max(shortage, 0), hybrid_gate: hybridGate };
       await storeIdempotent(scope, idemKey, user, hash, response);
       await audit(user, 'trip.confirm_close', 'trip', tid, null, { cashReceived, shortage, hybrid_gate: hybridGate });
-      await hybridQueueWipe(tid);
+      await hybridQueueArchive(tid);
       return send(res, 200, response);
     }
     if (kind === 'edit-closed') {

@@ -152,20 +152,25 @@ const ORDER_CUSTODY_COLUMNS = [
 ];
 /* استنتاج العهدة للشحنات القائمة قبل جولة الحجم من حالتها الحالية، حتى لا تظهر راكدة بلا مكان. */
 const CUSTODY_BACKFILL_SQL = `UPDATE orders SET custody_status = CASE
-    WHEN settled=1 AND status IN ('returned','postponed','partial','cancelled','evasion') AND warehouse_received=1 THEN 'warehouse_return'
+    WHEN status='postponed' AND warehouse_received=1 THEN 'warehouse_postponed'
+    WHEN settled=1 AND status IN ('returned','partial','cancelled','evasion') AND warehouse_received=1 THEN 'warehouse_return_final'
     WHEN status='delivered' AND is_exchange=1 AND exchange_received=0 THEN 'with_courier'
     WHEN status='delivered' THEN 'closed'
-    WHEN status IN ('returned','postponed','partial','cancelled','evasion') AND warehouse_received=1 THEN 'warehouse_return'
+    WHEN status IN ('returned','partial','cancelled','evasion') AND warehouse_received=1 THEN 'warehouse_return_final'
     WHEN status IN ('returned','postponed','partial','cancelled','evasion','withCourier') THEN 'with_courier'
     ELSE 'awaiting_pickup' END,
   custody_since = CASE WHEN custody_since='' OR custody_since IS NULL THEN created_at ELSE custody_since END
   WHERE custody_since='' OR custody_since IS NULL`;
+/* فصل العهدة العائدة في القواعد القائمة: المؤجل لإعادة التوزيع، والباقي مرتجع نهائي. */
+const CUSTODY_SPLIT_SQL = `UPDATE orders SET custody_status = CASE WHEN status='postponed' THEN 'warehouse_postponed' ELSE 'warehouse_return_final' END
+  WHERE custody_status='warehouse_return'`;
 
 async function migratePg() {
   await pool.query('ALTER TABLE areas ADD COLUMN IF NOT EXISTS default_cod_amount DOUBLE PRECISION DEFAULT 0');
   for (const [col, def] of ORDER_CUSTODY_COLUMNS) await pool.query('ALTER TABLE orders ADD COLUMN IF NOT EXISTS ' + col + ' ' + def);
   await pool.query("ALTER TABLE trips ADD COLUMN IF NOT EXISTS external_ref TEXT DEFAULT ''");
   await pool.query(CUSTODY_BACKFILL_SQL);
+  await pool.query(CUSTODY_SPLIT_SQL);
   const checks = await pool.query("SELECT conname, pg_get_constraintdef(oid) def FROM pg_constraint WHERE conrelid='users'::regclass AND contype='c'");
   const roleChecks = checks.rows.filter(r => /role/.test(r.def));
   if (!roleChecks.some(r => /warehouse/.test(r.def))) {
@@ -182,6 +187,7 @@ function migrateSqlite() {
   const tripCols = sqlite.prepare('PRAGMA table_info(trips)').all().map(c => c.name);
   if (!tripCols.includes('external_ref')) sqlite.exec("ALTER TABLE trips ADD COLUMN external_ref TEXT DEFAULT ''");
   sqlite.exec(CUSTODY_BACKFILL_SQL);
+  sqlite.exec(CUSTODY_SPLIT_SQL);
   const usersSql = (sqlite.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='users'").get() || {}).sql || '';
   if (!usersSql.includes('warehouse')) {
     // SQLite لا يعدّل CHECK في مكانه؛ يُعاد بناء جدول users مع إيقاف FK مؤقتًا (sessions تشير إليه).

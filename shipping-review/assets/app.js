@@ -472,6 +472,27 @@ function renderHybridBadge() {
   if (btn) btn.hidden = false;
   b.textContent = 'آخر مزامنة: ' + (hybridStatus.last_sync_at ? fmtDate(hybridStatus.last_sync_at) : 'لم تتم بعد') + ' — حركات معلقة: ' + (hybridStatus.pending || 0) + (hybridStatus.last_error ? ' — خطأ: ' + hybridStatus.last_error : '');
 }
+/* إشعارات محلية لحظية من خادم المكتب (SSE): مسح المخزن يحدّث شاشة المحاسب فورًا.
+   لا اتصال إطلاقًا على السحابة، ولا Polling. */
+let localEvents = null;
+let localEventsTimer = null;
+function startLocalEvents() {
+  if (localEvents || !S || !S.events_enabled || typeof EventSource === 'undefined') return;
+  if (!['manager', 'office', 'warehouse', 'followup'].includes(S.user.role)) return;
+  try {
+    localEvents = new EventSource('/api/events');
+    localEvents.onmessage = e => {
+      let msg = {};
+      try { msg = JSON.parse(e.data || '{}'); } catch (err) { return; }
+      if (!String(msg.type || '').startsWith('warehouse.')) return;
+      clearTimeout(localEventsTimer);
+      localEventsTimer = setTimeout(() => {
+        if (!sessionExpired && navigator.onLine) load().catch(() => {});
+      }, 250);
+    };
+    localEvents.onerror = () => {};
+  } catch (e) { localEvents = null; }
+}
 async function load() {
   try {
     const boot = await ApiClient.get('/api/boot');
@@ -490,6 +511,7 @@ async function load() {
   }
   await loadRouteData(currentRoute);
   render();
+  startLocalEvents();
 }
 function handleSessionExpired() {
   if (!sessionActive) return;
@@ -664,7 +686,7 @@ function dashboardData() {
     activeCount: c.trips_active || 0,
     pendingCount: c.evasion_pending || 0,
     warehousePendingCount: c.warehouse_pending || 0,
-    custody: { awaiting_pickup: c.awaiting_pickup || 0, warehouse_ready: c.warehouse_ready || 0, with_courier: c.with_courier || 0, warehouse_return: c.warehouse_return || 0, closed: c.closed || 0 },
+    custody: { awaiting_pickup: c.awaiting_pickup || 0, warehouse_ready: c.warehouse_ready || 0, with_courier: c.with_courier || 0, warehouse_postponed: c.warehouse_postponed || 0, warehouse_return_final: c.warehouse_return_final || c.warehouse_return || 0, warehouse_return: c.warehouse_return_final || c.warehouse_return || 0, closed: c.closed || 0 },
     staleYellow: c.stale_yellow || 0,
     staleRed: c.stale_red || 0,
     returnOverdue: c.return_overdue || 0,
@@ -1068,9 +1090,21 @@ const WAREHOUSE_CATEGORIES = [
   { id: 'other', label: 'طرود أخرى' }
 ];
 function warehousePendingOrders() { return whReturns; }
+/* تجهيز الصوت بعد أول تفاعل مستخدم في شاشة الفرز: المتصفحات تمنع AudioContext قبل نقرة،
+   فبدون التجهيز يصمت المسح بعد تحديث الصفحة. */
+function primeAudio() {
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    const ctx = beep.ctx || (beep.ctx = new AC());
+    if (ctx.state === 'suspended') ctx.resume();
+  } catch (e) {}
+}
 function beep(freq, ms) {
   try {
-    const ctx = beep.ctx || (beep.ctx = new (window.AudioContext || window.webkitAudioContext)());
+    primeAudio();
+    const ctx = beep.ctx;
+    if (!ctx) return;
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     osc.frequency.value = freq;
@@ -1080,9 +1114,24 @@ function beep(freq, ms) {
     setTimeout(() => osc.stop(), ms || 120);
   } catch (e) {}
 }
+let lastScanCode = '';
+let lastScanAt = 0;
+let scanBusy = false;
 async function scanReceive(code) {
   const box = $('#scanBox');
   const result = $('#scanResult');
+  const now = Date.now();
+  /* نفس الكود خلال ثانيتين: تجاهل هادئ بلا صوت خطأ وبلا طلب خادم جديد. */
+  if (scanBusy || ShippingCalc.shouldIgnoreScan(lastScanCode, lastScanAt, code, now, 2000)) {
+    if (box) box.className = 'scan-box scan-dup';
+    if (result) result.textContent = 'تم مسحه للتو: ' + code;
+    const dupInput = $('#scanCode');
+    if (dupInput) { dupInput.value = ''; dupInput.focus(); }
+    return;
+  }
+  lastScanCode = String(code || '').trim();
+  lastScanAt = now;
+  scanBusy = true;
   try {
     const r = await ApiClient.post('/api/warehouse/receive-bulk', { mode: 'auto', codes: [code] });
     const item = (r.results || [])[0] || {};
@@ -1105,6 +1154,8 @@ async function scanReceive(code) {
     beep(220, 220);
     if (box) box.className = 'scan-box scan-err';
     if (result) result.textContent = 'خطأ: ' + e.message;
+  } finally {
+    scanBusy = false;
   }
   const input = $('#scanCode');
   if (input) { input.value = ''; input.focus(); }
@@ -1896,6 +1947,10 @@ function bindEvents() {
   $('#warehouseSearch').addEventListener('input', () => requestAnimationFrame(renderWarehouse));
   const scanInput = $('#scanCode');
   if (scanInput) {
+    scanInput.addEventListener('focus', primeAudio);
+    scanInput.addEventListener('pointerdown', primeAudio);
+    const warehouseView = $('#warehouseView') || scanInput.closest('section');
+    if (warehouseView) warehouseView.addEventListener('pointerdown', primeAudio);
     scanInput.addEventListener('keydown', e => {
       if (e.key === 'Enter') { e.preventDefault(); const code = scanInput.value.trim(); if (code) scanReceive(code); }
     });
@@ -1905,7 +1960,7 @@ function bindEvents() {
   if (handoverBtn) handoverBtn.onclick = async () => {
     const mid = $('#handoverSender').value;
     if (!mid) return toast('اختر الراسل أولًا.', true);
-    await confirmAction('إذن تسليم مرتجعات', '<p>سيُسجل تسليم كل المرتجعات الموجودة بالمخزن لهذا الراسل وإغلاق عهدتها.</p>', 'تسليم وإغلاق العهدة', async () => {
+    await confirmAction('إذن تسليم مرتجعات', '<p>سيُسجل تسليم المرتجعات النهائية فقط لهذا الراسل وإغلاق عهدتها. الشحنات المؤجلة لإعادة التوزيع لا تدخل هذا الإذن.</p>', 'تسليم وإغلاق العهدة', async () => {
       await withButtonLock(handoverBtn, async () => {
         const r = await ApiClient.post('/api/warehouse/return-handover', { merchant_id: Number(mid) });
         $('#handoverResult').innerHTML = '<p>أُغلقت عهدة ' + numHtml(r.count) + ' طرد مرتجع للراسل ' + esc(r.merchant.name) + '.</p><p>' + r.codes.map(codeHtml).join(' ') + '</p><button type="button" id="printHandover">طباعة إذن التسليم</button>';
