@@ -378,6 +378,22 @@
     });
   }
 
+  // ترتيب مسار المندوب: الترتيب اليدوي المحفوظ يبقى كما هو، والشحنات الجديدة
+  // تُضاف في الذيل بترتيب إسنادها الحالي دون إعادة خلط ما رتبه المندوب.
+  function mergeCourierRouteOrder(savedIds, currentIds) {
+    var current = (currentIds || []).map(function (id) { return Number(id); }).filter(function (id) { return Number.isFinite(id); });
+    var currentSet = {};
+    current.forEach(function (id) { currentSet[id] = true; });
+    var seen = {};
+    var merged = [];
+    (savedIds || []).forEach(function (raw) {
+      var id = Number(raw);
+      if (currentSet[id] && !seen[id]) { merged.push(id); seen[id] = true; }
+    });
+    current.forEach(function (id) { if (!seen[id]) { merged.push(id); seen[id] = true; } });
+    return merged;
+  }
+
   function findDuplicates(orders) {
     var byCode = {}, byPhone = {}, dupCodes = [], dupPhones = [];
     orders.forEach(function (o) {
@@ -393,7 +409,7 @@
     STATUSES: STATUSES, ROLES: ROLES, num: num, round2: round2, normalizePhone: normalizePhone,
     computeOrderMoney: computeOrderMoney, isParcelAccounted: isParcelAccounted, warehouseParcels: warehouseParcels,
     tripClosing: tripClosing, markTripEditedAfterClose: markTripEditedAfterClose, tripEditBadge: tripEditBadge,
-    merchantStatementRows: merchantStatementRows, findDuplicates: findDuplicates,
+    merchantStatementRows: merchantStatementRows, findDuplicates: findDuplicates, mergeCourierRouteOrder: mergeCourierRouteOrder,
     isSettled: isSettled, tripStatus: tripStatus, courierFrozen: courierFrozen,
     requestTripClose: requestTripClose, confirmTripClose: confirmTripClose,
     applyClosedTripEdit: applyClosedTripEdit, editCodAmount: editCodAmount,

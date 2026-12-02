@@ -67,7 +67,12 @@ async function settingsMap() {
 }
 function moneyWithSettings(o, settings) {
   const m = C.computeOrderMoney(o, o.area);
-  if (o.status === 'evasion' && o.evasionApproved && settings.evasion_fee_mode === 'half') m.courier_due = C.round2(m.courier_fee / 2);
+  if (o.status === 'evasion' && o.evasionApproved && settings.evasion_fee_mode === 'half') {
+    m.courier_due = C.round2(m.courier_fee / 2);
+    // ربح الشركة هو الباقي من خدمة المكتب بعد عمولة المندوب الفعلية، حتى تبقى
+    // المعادلة مقفولة: المحصل = صافي الراسل + عمولة المندوب + ربح الشركة.
+    m.company_earned = C.round2(m.office_charged - m.courier_due);
+  }
   if (o.status === 'returned' && settings.return_charge === 'charged') {
     m.courier_due = m.courier_fee; m.office_charged = m.office_service_fee; m.company_earned = m.company_profit; m.merchant_net = C.round2(0 - m.office_charged);
   }
@@ -75,6 +80,26 @@ function moneyWithSettings(o, settings) {
 }
 async function moneyFor(o) { return moneyWithSettings(o, await settingsMap()); }
 function placeholders(n) { return Array.from({ length: n }, () => '?').join(','); }
+/* إدخال مجمّع متعدد الصفوف في استعلام واحد لكل دفعة (يعمل على SQLite وPostgres عبر ترجمة ?).
+   حجم الدفعة يبقي عدد المعاملات أقل من 900 حتى لا تتجاوز حدود المحركين. */
+async function bulkInsert(table, columns, rows) {
+  if (!rows.length) return 0;
+  const perChunk = Math.max(1, Math.floor(900 / columns.length));
+  let inserted = 0;
+  for (let i = 0; i < rows.length; i += perChunk) {
+    const chunk = rows.slice(i, i + perChunk);
+    const valuesSql = chunk.map(() => '(' + placeholders(columns.length) + ')').join(',');
+    const params = [];
+    chunk.forEach(r => columns.forEach((c, ci) => params.push(r[ci])));
+    const res = await DB.run('INSERT INTO ' + table + '(' + columns.join(',') + ') VALUES ' + valuesSql, params);
+    inserted += res.changes;
+  }
+  return inserted;
+}
+/* بحث نصي بلا حساسية لحالة الأحرف على المحركين (ILIKE في Postgres وLIKE في SQLite)،
+   مع تجريد رموز النمط من مدخل المستخدم حتى لا تتحول إلى Wildcards صامتة. */
+function likeClause(column) { return column + (DB.isPg ? ' ILIKE ?' : ' LIKE ?') + " ESCAPE '\\'"; }
+function likePattern(q) { return '%' + String(q).replace(/[\\%_]/g, ch => '\\' + ch) + '%'; }
 async function latestEvasionsByOrder(ids) {
   const map = new Map();
   for (let i = 0; i < ids.length; i += 400) {
@@ -203,6 +228,20 @@ async function closingFor(tripId) {
   orders.forEach(o => { const m = o.money; cash += m.actual_collected_amount; due += m.courier_due; pending += m.courier_pending; earned += m.company_earned; });
   r.cashCollected = C.round2(cash); r.courierDue = C.round2(due); r.courierPending = C.round2(pending); r.companyEarned = C.round2(earned);
   r.courierRemitBeforeBalance = C.round2(cash - due); r.courierRemitToOffice = C.round2(r.courierRemitBeforeBalance + r.openingCourierBalance);
+  // تجميع الرواسل من مال الخادم نفسه (بعد إعدادات التهرب/المرتجع) لا من حساب الأساس،
+  // حتى تطابق معاينة التقفيلة كشف الراسل والمعادلة المحاسبية تمامًا.
+  const bySender = {};
+  orders.forEach(o => {
+    const key = o.merchant_id || 'غير محدد';
+    if (!bySender[key]) bySender[key] = { sender: key, orders: 0, cod: 0, collected: 0, officeCharged: 0, merchantNet: 0 };
+    const s = bySender[key]; const m = o.money;
+    s.orders += 1;
+    s.cod = C.round2(s.cod + m.cod_amount);
+    s.collected = C.round2(s.collected + m.actual_collected_amount);
+    s.officeCharged = C.round2(s.officeCharged + m.office_charged);
+    s.merchantNet = C.round2(s.merchantNet + m.merchant_net);
+  });
+  r.bySender = Object.values(bySender);
   r.orders = orders;
   return r;
 }
@@ -266,21 +305,31 @@ async function activeTripLink(orderId) {
   return await DB.get("SELECT tr.* FROM trip_orders t JOIN trips tr ON tr.id=t.trip_id WHERE t.order_id=? AND tr.status IN ('active','awaiting_close') ORDER BY t.id DESC LIMIT 1", [orderId]);
 }
 async function assignOrder(tid, oid) { return (await assignOrdersBatch(tid, [oid])) === 1; }
-/* إسناد دفعي: استعلامان للتحقق من النشط وعداد المحاولات مهما كان عدد الشحنات، بدل استعلامين لكل شحنة. */
+/* إسناد دفعي: قراءات مجمعة (نشط + عداد محاولات + غير مُسوّاة) ثم إدخال وتحديث مجمعان،
+   بلا استعلام لكل شحنة مهما كان عددها. */
 async function assignOrdersBatch(tid, orderIds) {
   const ids = [...new Set((orderIds || []).map(Number).filter(n => Number.isFinite(n) && n > 0))];
   if (!ids.length) return 0;
-  const activeRows = await DB.all("SELECT t.order_id FROM trip_orders t JOIN trips tr ON tr.id=t.trip_id WHERE t.order_id IN (" + placeholders(ids.length) + ") AND tr.status IN ('active','awaiting_close')", ids);
-  const active = new Set(activeRows.map(r => r.order_id));
-  const counts = new Map((await DB.all('SELECT order_id, COUNT(*) c FROM trip_orders WHERE order_id IN (' + placeholders(ids.length) + ') GROUP BY order_id', ids)).map(r => [r.order_id, Number(r.c)]));
-  let assigned = 0;
-  for (const oid of ids) {
-    if (active.has(oid)) continue;
-    await DB.run('INSERT INTO trip_orders(trip_id,order_id,attempt_no) VALUES(?,?,?)', [tid, oid, (counts.get(oid) || 0) + 1]);
-    await DB.run("UPDATE orders SET status='withCourier', warehouse_received=0, version=version+1 WHERE id=? AND settled=0", [oid]);
-    assigned++;
+  const active = new Set();
+  const counts = new Map();
+  const eligible = new Set();
+  for (let i = 0; i < ids.length; i += 400) {
+    const chunk = ids.slice(i, i + 400);
+    (await DB.all("SELECT t.order_id FROM trip_orders t JOIN trips tr ON tr.id=t.trip_id WHERE t.order_id IN (" + placeholders(chunk.length) + ") AND tr.status IN ('active','awaiting_close')", chunk))
+      .forEach(r => active.add(r.order_id));
+    (await DB.all('SELECT order_id, COUNT(*) c FROM trip_orders WHERE order_id IN (' + placeholders(chunk.length) + ') GROUP BY order_id', chunk))
+      .forEach(r => counts.set(r.order_id, Number(r.c)));
+    (await DB.all('SELECT id FROM orders WHERE id IN (' + placeholders(chunk.length) + ') AND settled=0', chunk))
+      .forEach(r => eligible.add(r.id));
   }
-  return assigned;
+  const toAssign = ids.filter(oid => eligible.has(oid) && !active.has(oid));
+  if (!toAssign.length) return 0;
+  await bulkInsert('trip_orders', ['trip_id', 'order_id', 'attempt_no'], toAssign.map(oid => [tid, oid, (counts.get(oid) || 0) + 1]));
+  for (let i = 0; i < toAssign.length; i += 400) {
+    const chunk = toAssign.slice(i, i + 400);
+    await DB.run("UPDATE orders SET status='withCourier', warehouse_received=0, version=version+1 WHERE id IN (" + placeholders(chunk.length) + ") AND settled=0", chunk);
+  }
+  return toAssign.length;
 }
 
 /* ---------- Offline-first sync: Idempotency + تعارضات ظاهرة ---------- */
@@ -455,6 +504,8 @@ const FIELD_ALIASES = {
   merchant_name: ['merchant_name', 'الراسل', 'راسل', 'الحساب', 'المرسل', 'sender', 'merchant'],
   area_name: ['area_name', 'المدينة', 'المحافظة', 'المنطقة', 'المسار', 'city', 'area'],
   cod_amount: ['cod_amount', 'السعر', 'تحصيل نقدي', 'التحصيل', 'المبلغ', 'price', 'cod'],
+  multiplier: ['multiplier', 'معامل المندوب', 'المعامل', 'معامل'],
+  extra_bearer: ['extra_bearer', 'متحمل الزيادة', 'تحمل الزيادة', 'extra bearer'],
   is_exchange: ['is_exchange', 'طرد مقابل طرد', 'تبديل', 'exchange']
 };
 function normHeader(h) { return String(h || '').trim().replace(/\s+/g, ' '); }
@@ -510,7 +561,13 @@ async function validateImportRows(mappedRows) {
     else if (codNum <= 0) warnings.push('استُخدم السعر الافتراضي للمنطقة.');
     if (row.merchant_name && !merchantNames.has(String(row.merchant_name).trim())) warnings.push('راسل جديد سيُنشأ عند الاستيراد: ' + row.merchant_name);
     if (row.area_name && !area) warnings.push('منطقة جديدة ستُنشأ عند الاستيراد: ' + row.area_name);
-    return { row: i + 1, code, valid: errors.length === 0, errors, warnings, phone: phoneCheck.phone, cod_amount: effectivePrice, merchant_name: row.merchant_name || '', area_name: row.area_name || '' };
+    let multiplier = 1;
+    if (row.multiplier !== undefined && row.multiplier !== null && String(row.multiplier).trim() !== '') {
+      multiplier = C.num(row.multiplier);
+      if (!(multiplier > 0)) errors.push('معامل المندوب غير صالح.');
+    }
+    const extraBearer = (row.extra_bearer === 'company' || row.extra_bearer === 'الشركة') ? 'company' : 'sender';
+    return { row: i + 1, code, valid: errors.length === 0, errors, warnings, phone: phoneCheck.phone, cod_amount: effectivePrice, merchant_name: row.merchant_name || '', area_name: row.area_name || '', multiplier, extra_bearer: extraBearer };
   });
   const invalid = details.filter(d => !d.valid);
   return {
@@ -519,35 +576,35 @@ async function validateImportRows(mappedRows) {
     errors: invalid.map(d => ({ row: d.row, code: d.code, errors: d.errors }))
   };
 }
+/* استيراد جماعي سريع: التحقق (بما فيه فحص التكرار المجمع) والإدخال داخل معاملة واحدة.
+   الرواسل والمناطق الجديدة تُدخل مجمعة مرة واحدة لكل اسم، والشحنات تُدخل متعددة الصفوف
+   بدفعات، فلا يوجد أي استعلام لكل صف. */
 async function importMappedRows(user, mappedRows) {
-  const validation = await validateImportRows(mappedRows);
-  const [areas, merchants] = await Promise.all([DB.all('SELECT * FROM areas'), DB.all('SELECT id,name FROM merchants')]);
-  const areaById = new Map(areas.map(a => [a.id, a]));
-  const areaByName = new Map(areas.map(a => [String(a.name).trim(), a]));
-  const merchantByName = new Map(merchants.map(m => [String(m.name).trim(), m.id]));
+  let validation = null;
   let created = 0;
   await DB.transaction(async () => {
-    for (let i = 0; i < mappedRows.length; i++) {
-      const detail = validation.rows[i];
-      if (!detail.valid) continue;
-      const row = mappedRows[i];
-      let merchantId = row.merchant_id || null;
-      if (!merchantId && row.merchant_name) {
-        const name = String(row.merchant_name).trim();
-        merchantId = merchantByName.get(name) || null;
-        if (!merchantId) { merchantId = await DB.insertId('INSERT INTO merchants(name) VALUES(?)', [name]); merchantByName.set(name, merchantId); }
-      }
-      let areaId = row.area_id || null;
-      if (!areaId && row.area_name) {
-        const name = String(row.area_name).trim();
-        const ex = areaByName.get(name);
-        areaId = ex ? ex.id : await DB.insertId('INSERT INTO areas(name,courier_fee_base,company_profit_base) VALUES(?,40,25)', [name]);
-        if (!ex) areaByName.set(name, { id: areaId, name, default_cod_amount: 0 });
-      }
-      await DB.run('INSERT INTO orders(code,merchant_id,customer_name,phone,address,area_id,cod_amount,is_exchange) VALUES(?,?,?,?,?,?,?,?)',
-        [detail.code, merchantId, row.customer_name || '', detail.phone, row.address || '', areaId, detail.cod_amount, row.is_exchange ? 1 : 0]);
-      created++;
+    validation = await validateImportRows(mappedRows);
+    const valid = validation.rows.map((detail, i) => ({ detail, row: mappedRows[i] })).filter(x => x.detail.valid);
+    if (!valid.length) return;
+    const [areas, merchants] = await Promise.all([DB.all('SELECT * FROM areas'), DB.all('SELECT id,name FROM merchants')]);
+    let areaByName = new Map(areas.map(a => [String(a.name).trim(), a]));
+    let merchantByName = new Map(merchants.map(m => [String(m.name).trim(), m.id]));
+    const newMerchantNames = [...new Set(valid.map(x => String(x.row.merchant_name || '').trim()).filter(name => name && !merchantByName.has(name)))];
+    if (newMerchantNames.length) {
+      await bulkInsert('merchants', ['name'], newMerchantNames.map(name => [name]));
+      merchantByName = new Map((await DB.all('SELECT id,name FROM merchants')).map(m => [String(m.name).trim(), m.id]));
     }
+    const newAreaNames = [...new Set(valid.map(x => String(x.row.area_name || '').trim()).filter(name => name && !areaByName.has(name)))];
+    if (newAreaNames.length) {
+      await bulkInsert('areas', ['name', 'courier_fee_base', 'company_profit_base'], newAreaNames.map(name => [name, 40, 25]));
+      areaByName = new Map((await DB.all('SELECT * FROM areas')).map(a => [String(a.name).trim(), a]));
+    }
+    const values = valid.map(({ detail, row }) => {
+      const merchantId = row.merchant_id || (row.merchant_name ? (merchantByName.get(String(row.merchant_name).trim()) || null) : null);
+      const areaId = row.area_id || (row.area_name ? ((areaByName.get(String(row.area_name).trim()) || {}).id || null) : null);
+      return [detail.code, merchantId, row.customer_name || '', detail.phone, row.address || '', areaId, detail.cod_amount, detail.multiplier, detail.extra_bearer, row.is_exchange ? 1 : 0];
+    });
+    created = await bulkInsert('orders', ['code', 'merchant_id', 'customer_name', 'phone', 'address', 'area_id', 'cod_amount', 'multiplier', 'extra_bearer', 'is_exchange'], values);
   });
   const skipped = validation.invalid_count;
   const warnings = validation.rows.flatMap(d => d.warnings.map(w => 'صف ' + d.row + ': ' + w));
@@ -679,7 +736,7 @@ async function api(req, res, url) {
     if (url.searchParams.get('created_from')) { where.push('created_at>=?'); params.push(url.searchParams.get('created_from')); }
     if (url.searchParams.get('created_to')) { where.push('created_at<?'); params.push(url.searchParams.get('created_to')); }
     const q = String(url.searchParams.get('q') || '').trim();
-    if (q) { where.push('(code LIKE ? OR customer_name LIKE ? OR phone LIKE ?)'); params.push('%' + q + '%', '%' + q + '%', '%' + q + '%'); }
+    if (q) { where.push('(' + likeClause('code') + ' OR ' + likeClause('customer_name') + ' OR ' + likeClause('phone') + ')'); params.push(likePattern(q), likePattern(q), likePattern(q)); }
     const whereSql = where.length ? ' WHERE ' + where.join(' AND ') : '';
     const total = (await DB.get('SELECT COUNT(*) c FROM orders' + whereSql, params)).c;
     const rows = await DB.all('SELECT * FROM orders' + whereSql + ' ORDER BY id DESC LIMIT ? OFFSET ?', [...params, pg.pageSize, pg.offset]);
@@ -694,7 +751,7 @@ async function api(req, res, url) {
     const params = [];
     if (url.searchParams.get('status')) { where.push('status=?'); params.push(url.searchParams.get('status')); }
     const q = String(url.searchParams.get('q') || '').trim();
-    if (q) { where.push('(code LIKE ? OR customer_name LIKE ? OR phone LIKE ?)'); params.push('%' + q + '%', '%' + q + '%', '%' + q + '%'); }
+    if (q) { where.push('(' + likeClause('code') + ' OR ' + likeClause('customer_name') + ' OR ' + likeClause('phone') + ')'); params.push(likePattern(q), likePattern(q), likePattern(q)); }
     const whereSql = ' WHERE ' + where.join(' AND ');
     const total = (await DB.get('SELECT COUNT(*) c FROM orders' + whereSql, params)).c;
     const rows = await DB.all('SELECT * FROM orders' + whereSql + ' ORDER BY id DESC LIMIT ? OFFSET ?', [...params, pg.pageSize, pg.offset]);
@@ -713,7 +770,7 @@ async function api(req, res, url) {
     if (url.searchParams.get('created_from')) { where.push('created_at>=?'); params.push(url.searchParams.get('created_from')); }
     if (url.searchParams.get('created_to')) { where.push('created_at<?'); params.push(url.searchParams.get('created_to')); }
     const q = String(url.searchParams.get('q') || '').trim();
-    if (q) { where.push('(action LIKE ? OR user_name LIKE ? OR reason LIKE ?)'); params.push('%' + q + '%', '%' + q + '%', '%' + q + '%'); }
+    if (q) { where.push('(' + likeClause('action') + ' OR ' + likeClause('user_name') + ' OR ' + likeClause('reason') + ')'); params.push(likePattern(q), likePattern(q), likePattern(q)); }
     const whereSql = where.length ? ' WHERE ' + where.join(' AND ') : '';
     const total = (await DB.get('SELECT COUNT(*) c FROM audit_logs' + whereSql, params)).c;
     const audit = await DB.all('SELECT * FROM audit_logs' + whereSql + ' ORDER BY id DESC LIMIT ? OFFSET ?', [...params, pg.pageSize, pg.offset]);
@@ -1134,7 +1191,8 @@ async function api(req, res, url) {
   if (stmtMatch) {
     if (!requireRole(res, user, ['office', 'manager'])) return;
     const mid = Number(stmtMatch[1]); const merchant = await DB.get('SELECT * FROM merchants WHERE id=?', [mid]); if (!merchant) return err(res, 404, 'راسل غير موجود.');
-    const rowsRaw = await orderRowsBatch(await DB.all('SELECT * FROM orders WHERE merchant_id=? AND settled_in_trip_id IS NOT NULL AND statement_id IS NULL ORDER BY id', [mid]));
+    // الكشف يسوّي الحالات المالية المنتهية فقط؛ المؤجلة تبقى قابلة لإعادة الإرسال ولا تُختم SETTLED.
+    const rowsRaw = await orderRowsBatch(await DB.all("SELECT * FROM orders WHERE merchant_id=? AND settled_in_trip_id IS NOT NULL AND statement_id IS NULL AND status IN ('delivered','partial','evasion','returned','cancelled') ORDER BY id", [mid]));
     const rows = rowsRaw.map(o => ({ code: o.code, status: o.status, cod_amount: o.money.cod_amount, actual_collected_amount: o.money.actual_collected_amount, office_service_fee: o.money.office_charged, multiplier: o.money.multiplier, merchant_net: o.money.merchant_net }));
     const periodNet = C.round2(rows.reduce((s, r) => s + r.merchant_net, 0));
     const closing = C.round2(merchant.opening_balance + periodNet);

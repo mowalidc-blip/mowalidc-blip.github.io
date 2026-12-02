@@ -1040,14 +1040,17 @@ function courierTrip() {
 }
 function courierTripOrders(trip) {
   if (!trip) return [];
-  const orders = (S.orders || []).filter(o => (S.trip_orders || []).some(t => Number(t.trip_id) === Number(trip.id) && Number(t.order_id) === Number(o.id)));
+  const byId = new Map((S.orders || []).map(o => [Number(o.id), o]));
+  // ترتيب الإسناد الحالي هو ذيل القائمة؛ الترتيب اليدوي المحفوظ لا يُمسح عند وصول شحنات جديدة.
+  const assignmentIds = (S.trip_orders || [])
+    .filter(t => Number(t.trip_id) === Number(trip.id))
+    .slice().sort((a, b) => Number(a.id) - Number(b.id))
+    .map(t => Number(t.order_id)).filter(id => byId.has(id));
   const saved = courierRouteOrder[String(trip.id)] || [];
-  const pos = new Map(saved.map((id, i) => [Number(id), i]));
-  return orders.slice().sort((a, b) => {
-    const pa = pos.has(Number(a.id)) ? pos.get(Number(a.id)) : 100000 + Number(a.id);
-    const pb = pos.has(Number(b.id)) ? pos.get(Number(b.id)) : 100000 + Number(b.id);
-    return pa - pb;
-  });
+  const merged = window.ShippingCalc && window.ShippingCalc.mergeCourierRouteOrder
+    ? window.ShippingCalc.mergeCourierRouteOrder(saved, assignmentIds)
+    : assignmentIds;
+  return merged.map(id => byId.get(Number(id))).filter(Boolean);
 }
 function saveCourierRoute(tripId, orders) {
   courierRouteOrder[String(tripId)] = orders.map(o => Number(o.id));
