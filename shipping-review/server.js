@@ -10,6 +10,8 @@ const C = require('./assets/calc.js');
 const DB = require('./lib/db.js');
 const storage = require('./lib/storage.js');
 const { parseXlsx } = require('./lib/xlsx.js');
+const { cairoDayBounds } = require('./lib/cairo.js');
+const { validateEgyptianPhone, PHONE_ERROR } = require('./lib/validate.js');
 
 const ROOT = __dirname;
 const PORT = Number(process.env.PORT || 4173);
@@ -34,6 +36,7 @@ async function ensureSeed() {
       await DB.run(ins, ['followup', '01000000003', 'المتابعة', 'followup', hashPw('followup123')]);
       await DB.run(ins, ['courier', '01000000004', 'المندوب التجريبي', 'courier', hashPw('courier123')]);
       await DB.run(ins, ['courier2', '01000000005', 'مندوب ثانٍ', 'courier', hashPw('courier123')]);
+      await DB.run(ins, ['warehouse', '01000000006', 'أمين المخزن', 'warehouse', hashPw('warehouse123')]);
     }
     if (!Number((await DB.get('SELECT COUNT(*) c FROM areas')).c)) {
       const a = 'INSERT INTO areas(name,courier_fee_base,company_profit_base) VALUES(?,?,?)';
@@ -58,37 +61,139 @@ async function audit(user, action, entity, entityId, before, after, reason) {
   await DB.run('INSERT INTO audit_logs(user_id,user_name,action,entity,entity_id,before_json,after_json,reason) VALUES(?,?,?,?,?,?,?,?)',
     [user ? user.id : null, user ? user.name : '', action, entity || '', String(entityId || ''), before ? JSON.stringify(before) : '', after ? JSON.stringify(after) : '', reason || '']);
 }
-async function moneyFor(o) {
+async function settingsMap() {
+  const rows = await DB.all('SELECT key,value FROM settings');
+  return Object.fromEntries(rows.map(r => [r.key, r.value]));
+}
+function moneyWithSettings(o, settings) {
   const m = C.computeOrderMoney(o, o.area);
-  if (o.status === 'evasion' && o.evasionApproved && await setting('evasion_fee_mode') === 'half') m.courier_due = C.round2(m.courier_fee / 2);
-  if (o.status === 'returned' && await setting('return_charge') === 'charged') {
+  if (o.status === 'evasion' && o.evasionApproved && settings.evasion_fee_mode === 'half') m.courier_due = C.round2(m.courier_fee / 2);
+  if (o.status === 'returned' && settings.return_charge === 'charged') {
     m.courier_due = m.courier_fee; m.office_charged = m.office_service_fee; m.company_earned = m.company_profit; m.merchant_net = C.round2(0 - m.office_charged);
   }
   return m;
 }
+async function moneyFor(o) { return moneyWithSettings(o, await settingsMap()); }
+function placeholders(n) { return Array.from({ length: n }, () => '?').join(','); }
+async function latestEvasionsByOrder(ids) {
+  const map = new Map();
+  for (let i = 0; i < ids.length; i += 400) {
+    const chunk = ids.slice(i, i + 400);
+    if (!chunk.length) continue;
+    const rows = await DB.all('SELECT * FROM evasion_requests WHERE order_id IN (' + placeholders(chunk.length) + ') ORDER BY id DESC', chunk);
+    for (const ev of rows) if (!map.has(ev.order_id)) map.set(ev.order_id, ev);
+  }
+  return map;
+}
+/* تجميع دفعي: 3 استعلامات لكل القائمة (مناطق + آخر تهرب + إعدادات) بدل استعلامين لكل شحنة. */
+async function orderRowsBatch(rows) {
+  if (!rows.length) return [];
+  const [areas, evasions, settings] = await Promise.all([
+    DB.all('SELECT * FROM areas ORDER BY id'),
+    latestEvasionsByOrder(rows.map(r => r.id)),
+    settingsMap()
+  ]);
+  const areaById = new Map(areas.map(a => [a.id, a]));
+  return rows.map(o => {
+    const area = o.area_id ? areaById.get(o.area_id) : null;
+    const ev = evasions.get(o.id) || null;
+    const base = {
+      id: o.id, code: o.code, merchant_id: o.merchant_id, senderId: o.merchant_id, customer_name: o.customer_name,
+      phone: o.phone, address: o.address, area_id: o.area_id, cod_amount: o.cod_amount, actual_collected_amount: o.actual_collected_amount,
+      status: o.status, multiplier: o.multiplier, extraBearer: o.extra_bearer, is_exchange: !!o.is_exchange,
+      exchange_received: !!o.exchange_received, warehouse_received: !!o.warehouse_received, postpone_count: o.postpone_count,
+      partial_desc: o.partial_desc, partial_photo: o.partial_photo, settled: !!o.settled, settled_in_trip_id: o.settled_in_trip_id,
+      statement_id: o.statement_id, version: o.version || 1, area: area ? { id: area.id, name: area.name, courier_fee_base: area.courier_fee_base, company_profit_base: area.company_profit_base, default_cod_amount: area.default_cod_amount || 0 } : null,
+      evasionApproved: ev ? ev.status === 'approved' : false, evasionRejected: ev ? ev.status === 'rejected' : false,
+      evasion: ev ? { ...ev, photo_path: ev.photo_name ? '/api/photos/' + ev.photo_name : '' } : null, created_at: o.created_at, updated_at: o.updated_at
+    };
+    base.money = moneyWithSettings(base, settings);
+    return base;
+  });
+}
 async function orderRow(o) {
   if (!o) return null;
-  const area = o.area_id ? await DB.get('SELECT * FROM areas WHERE id=?', [o.area_id]) : null;
-  const ev = await DB.get('SELECT * FROM evasion_requests WHERE order_id=? ORDER BY id DESC LIMIT 1', [o.id]);
-  const base = {
-    id: o.id, code: o.code, merchant_id: o.merchant_id, senderId: o.merchant_id, customer_name: o.customer_name,
-    phone: o.phone, address: o.address, area_id: o.area_id, cod_amount: o.cod_amount, actual_collected_amount: o.actual_collected_amount,
-    status: o.status, multiplier: o.multiplier, extraBearer: o.extra_bearer, is_exchange: !!o.is_exchange,
-    exchange_received: !!o.exchange_received, warehouse_received: !!o.warehouse_received, postpone_count: o.postpone_count,
-    partial_desc: o.partial_desc, partial_photo: o.partial_photo, settled: !!o.settled, settled_in_trip_id: o.settled_in_trip_id,
-    statement_id: o.statement_id, version: o.version || 1, area: area ? { id: area.id, name: area.name, courier_fee_base: area.courier_fee_base, company_profit_base: area.company_profit_base } : null,
-    evasionApproved: ev ? ev.status === 'approved' : false, evasionRejected: ev ? ev.status === 'rejected' : false,
-    evasion: ev ? { ...ev, photo_path: ev.photo_name ? '/api/photos/' + ev.photo_name : '' } : null, created_at: o.created_at
-  };
-  base.money = await moneyFor(base);
-  return base;
+  return (await orderRowsBatch([o]))[0];
 }
 async function tripOrders(tripId) {
   const rows = await DB.all('SELECT o.* FROM trip_orders t JOIN orders o ON o.id=t.order_id WHERE t.trip_id=? ORDER BY t.id', [tripId]);
-  const out = [];
-  for (const r of rows) out.push(await orderRow(r));
-  return out;
+  return orderRowsBatch(rows);
 }
+
+/* ---------- أمين المخزن: طرود عائدة فقط، بلا أسعار ---------- */
+const WAREHOUSE_RETURN_STATUSES = ['returned', 'postponed', 'partial', 'evasion', 'cancelled'];
+const WAREHOUSE_SQL = "(settled=0 AND (status IN ('returned','postponed','partial','evasion','cancelled') OR (status='delivered' AND is_exchange=1)))";
+const WAREHOUSE_PENDING_SQL = "(settled=0 AND ((status IN ('returned','postponed','partial','evasion','cancelled') AND warehouse_received=0) OR (status='delivered' AND is_exchange=1 AND exchange_received=0)))";
+function isWarehousePending(o) {
+  if (!o || o.settled) return false;
+  if (WAREHOUSE_RETURN_STATUSES.includes(o.status)) return !o.warehouse_received;
+  if (o.status === 'delivered' && o.is_exchange) return !o.exchange_received;
+  return false;
+}
+function warehouseOrderView(o, areaById, merchantById) {
+  const area = o.area_id ? areaById.get(o.area_id) : null;
+  const merchant = o.merchant_id ? merchantById.get(o.merchant_id) : null;
+  return {
+    id: o.id, code: o.code, merchant_id: o.merchant_id, merchant_name: merchant ? merchant.name : '',
+    customer_name: o.customer_name, phone: o.phone, address: o.address, area_id: o.area_id,
+    area: area ? { id: area.id, name: area.name } : null,
+    status: o.status, is_exchange: !!o.is_exchange, exchange_received: !!o.exchange_received,
+    warehouse_received: !!o.warehouse_received, warehouse_pending: isWarehousePending(o),
+    postpone_count: o.postpone_count, partial_desc: o.partial_desc, version: o.version || 1, created_at: o.created_at
+  };
+}
+async function warehouseRowsBatch(rows) {
+  if (!rows.length) return [];
+  const [areas, merchants] = await Promise.all([DB.all('SELECT id,name FROM areas ORDER BY id'), DB.all('SELECT id,name FROM merchants ORDER BY id')]);
+  const areaById = new Map(areas.map(a => [a.id, a]));
+  const merchantById = new Map(merchants.map(m => [m.id, m]));
+  return rows.map(o => warehouseOrderView(o, areaById, merchantById));
+}
+
+/* سعر الأوردر: اليدوي إن أُدخل، وإلا السعر الافتراضي للمنطقة. */
+function hasManualPrice(body) { return body.cod_amount !== undefined && body.cod_amount !== null && String(body.cod_amount).trim() !== ''; }
+function resolveCodAmount(body, area) {
+  if (hasManualPrice(body)) return C.num(body.cod_amount);
+  return area ? C.num(area.default_cod_amount) : 0;
+}
+
+/* ---------- منع التكرار للبوابات المالية ---------- */
+function idempotencyKeyOf(req, body) {
+  const raw = (req && req.headers && req.headers['idempotency-key']) || (body && (body.idempotency_key || body.idempotencyKey || body.client_op_id)) || '';
+  const key = String(raw).trim();
+  return key && key.length <= 200 ? key : '';
+}
+function requestHash(obj) { return crypto.createHash('sha256').update(JSON.stringify(obj || {})).digest('hex'); }
+async function findIdempotent(scope, key) {
+  if (!key) return null;
+  return DB.get('SELECT * FROM idempotency_keys WHERE scope=? AND idem_key=?', [scope, key]);
+}
+async function storeIdempotent(scope, key, user, hash, response) {
+  if (!key) return;
+  await DB.run('INSERT INTO idempotency_keys(scope,idem_key,user_id,request_hash,response_json) VALUES(?,?,?,?,?) ON CONFLICT(scope,idem_key) DO NOTHING',
+    [scope, key, user ? user.id : null, hash, JSON.stringify(response)]);
+}
+/* يعيد true إن أُرسلت استجابة مكررة جاهزة (نفس المفتاح ونفس الطلب)، ويرسل 409 عند اختلاف الطلب. */
+async function replayIdempotent(res, scope, key, hash) {
+  const prior = await findIdempotent(scope, key);
+  if (!prior) return false;
+  if (prior.request_hash && hash && prior.request_hash !== hash) {
+    err(res, 409, 'مفتاح منع التكرار مستخدم من قبل بطلب مختلف؛ لم يُنفَّذ شيء.');
+    return true;
+  }
+  let stored = {};
+  try { stored = JSON.parse(prior.response_json || '{}'); } catch (e) { stored = {}; }
+  send(res, 200, { ...stored, ok: true, duplicate: true });
+  return true;
+}
+
+/* ---------- ترقيم وفلترة من الخادم ---------- */
+function parsePagination(url) {
+  const page = Math.max(1, Math.floor(Number(url.searchParams.get('page')) || 1));
+  const pageSize = Math.min(200, Math.max(1, Math.floor(Number(url.searchParams.get('page_size')) || 50)));
+  return { page, pageSize, offset: (page - 1) * pageSize };
+}
+function pageMeta(total, pg) { return { page: pg.page, page_size: pg.pageSize, total: Number(total), total_pages: Math.max(1, Math.ceil(Number(total) / pg.pageSize)) }; }
 async function closingFor(tripId) {
   const trip = await DB.get('SELECT * FROM trips WHERE id=?', [tripId]);
   const orders = await tripOrders(tripId);
@@ -100,6 +205,35 @@ async function closingFor(tripId) {
   r.courierRemitBeforeBalance = C.round2(cash - due); r.courierRemitToOffice = C.round2(r.courierRemitBeforeBalance + r.openingCourierBalance);
   r.orders = orders;
   return r;
+}
+/* يومية لوحة المؤشرات: تجميعات SQL خفيفة بحدود يوم Africa/Cairo (الطوابع مخزنة UTC). */
+async function dailyDashboard(dateInput) {
+  const b = cairoDayBounds(dateInput || undefined);
+  const range = [b.startSql, b.endSql];
+  const [created, byStatus, tripsCreated, tripsClosed, ledger, statements, evasionCreated, evasionPending, warehousePending] = await Promise.all([
+    DB.get('SELECT COUNT(*) c, COALESCE(SUM(cod_amount),0) cod, COALESCE(SUM(actual_collected_amount),0) collected FROM orders WHERE created_at>=? AND created_at<?', range),
+    DB.all('SELECT status, COUNT(*) c FROM orders WHERE created_at>=? AND created_at<? GROUP BY status', range),
+    DB.get('SELECT COUNT(*) c FROM trips WHERE created_at>=? AND created_at<?', range),
+    DB.get("SELECT COUNT(*) c, COALESCE(SUM(cash_received),0) cash, COALESCE(SUM(cash_shortage),0) shortage FROM trips WHERE closed_at>=? AND closed_at<? AND closed_at<>''", range),
+    DB.get('SELECT COUNT(*) c, COALESCE(SUM(amount),0) amount FROM courier_ledger WHERE created_at>=? AND created_at<?', range),
+    DB.get('SELECT COUNT(*) c, COALESCE(SUM(period_net),0) net FROM merchant_statements WHERE created_at>=? AND created_at<?', range),
+    DB.get('SELECT COUNT(*) c FROM evasion_requests WHERE created_at>=? AND created_at<?', range),
+    DB.get("SELECT COUNT(*) c FROM evasion_requests WHERE status='pending'"),
+    DB.get('SELECT COUNT(*) c FROM orders WHERE ' + WAREHOUSE_PENDING_SQL)
+  ]);
+  const statusCounts = {};
+  byStatus.forEach(r => { statusCounts[r.status] = Number(r.c); });
+  return {
+    timezone: b.timezone, date: b.date, bounds: { start_utc: b.startUtc, end_utc: b.endUtc },
+    orders_created: Number(created.c), cod_total: C.round2(Number(created.cod)), collected_total: C.round2(Number(created.collected)),
+    orders_by_status: statusCounts,
+    trips_created: Number(tripsCreated.c), trips_closed: Number(tripsClosed.c),
+    cash_received_total: C.round2(Number(tripsClosed.cash)), cash_shortage_total: C.round2(Number(tripsClosed.shortage)),
+    ledger_entries: Number(ledger.c), ledger_amount_total: C.round2(Number(ledger.amount)),
+    statements_created: Number(statements.c), statements_net_total: C.round2(Number(statements.net)),
+    evasion_created: Number(evasionCreated.c), evasion_pending: Number(evasionPending.c),
+    warehouse_pending: Number(warehousePending.c)
+  };
 }
 function send(res, code, obj) { const b = JSON.stringify(obj); res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(b) }); res.end(b); }
 function err(res, code, msg) { send(res, code, { ok: false, error: msg }); }
@@ -131,13 +265,22 @@ async function clearLoginFailures(ip) { await DB.run('DELETE FROM login_attempts
 async function activeTripLink(orderId) {
   return await DB.get("SELECT tr.* FROM trip_orders t JOIN trips tr ON tr.id=t.trip_id WHERE t.order_id=? AND tr.status IN ('active','awaiting_close') ORDER BY t.id DESC LIMIT 1", [orderId]);
 }
-async function assignOrder(tid, oid) {
-  const active = await DB.get("SELECT t.id FROM trip_orders t JOIN trips tr ON tr.id=t.trip_id WHERE t.order_id=? AND tr.status IN ('active','awaiting_close')", [oid]);
-  if (active) return false;
-  const attempt = Number((await DB.get('SELECT COUNT(*) c FROM trip_orders WHERE order_id=?', [oid])).c) + 1;
-  await DB.run('INSERT INTO trip_orders(trip_id,order_id,attempt_no) VALUES(?,?,?)', [tid, oid, attempt]);
-  await DB.run("UPDATE orders SET status='withCourier', warehouse_received=0, version=version+1 WHERE id=? AND settled=0", [oid]);
-  return true;
+async function assignOrder(tid, oid) { return (await assignOrdersBatch(tid, [oid])) === 1; }
+/* إسناد دفعي: استعلامان للتحقق من النشط وعداد المحاولات مهما كان عدد الشحنات، بدل استعلامين لكل شحنة. */
+async function assignOrdersBatch(tid, orderIds) {
+  const ids = [...new Set((orderIds || []).map(Number).filter(n => Number.isFinite(n) && n > 0))];
+  if (!ids.length) return 0;
+  const activeRows = await DB.all("SELECT t.order_id FROM trip_orders t JOIN trips tr ON tr.id=t.trip_id WHERE t.order_id IN (" + placeholders(ids.length) + ") AND tr.status IN ('active','awaiting_close')", ids);
+  const active = new Set(activeRows.map(r => r.order_id));
+  const counts = new Map((await DB.all('SELECT order_id, COUNT(*) c FROM trip_orders WHERE order_id IN (' + placeholders(ids.length) + ') GROUP BY order_id', ids)).map(r => [r.order_id, Number(r.c)]));
+  let assigned = 0;
+  for (const oid of ids) {
+    if (active.has(oid)) continue;
+    await DB.run('INSERT INTO trip_orders(trip_id,order_id,attempt_no) VALUES(?,?,?)', [tid, oid, (counts.get(oid) || 0) + 1]);
+    await DB.run("UPDATE orders SET status='withCourier', warehouse_received=0, version=version+1 WHERE id=? AND settled=0", [oid]);
+    assigned++;
+  }
+  return assigned;
 }
 
 /* ---------- Offline-first sync: Idempotency + تعارضات ظاهرة ---------- */
@@ -229,10 +372,13 @@ async function applyCourierEvasion(user, payload, event) {
 async function applyOfficeOrderCreate(user, payload) {
   const code = String(payload.code || '').trim();
   if (!code) return { status: 'conflict', reason: 'كود الشحنة مطلوب للمزامنة دون تكرار.' };
+  const phoneCheck = validateEgyptianPhone(payload.phone || '');
+  if (!phoneCheck.ok) return { status: 'conflict', reason: PHONE_ERROR };
   const exists = await DB.get('SELECT id FROM orders WHERE code=?', [code]);
   if (exists) return { status: 'applied', result: { id: exists.id, code, duplicate_code: true } };
+  const area = payload.area_id ? await DB.get('SELECT * FROM areas WHERE id=?', [payload.area_id]) : null;
   const id = await DB.insertId('INSERT INTO orders(code,merchant_id,customer_name,phone,address,area_id,cod_amount,multiplier,extra_bearer,is_exchange) VALUES(?,?,?,?,?,?,?,?,?,?)',
-    [code, payload.merchant_id || null, payload.customer_name || '', C.normalizePhone(payload.phone || ''), payload.address || '', payload.area_id || null, C.num(payload.cod_amount), C.num(payload.multiplier) || 1, payload.extra_bearer === 'company' ? 'company' : 'sender', payload.is_exchange ? 1 : 0]);
+    [code, payload.merchant_id || null, payload.customer_name || '', phoneCheck.phone, payload.address || '', payload.area_id || null, resolveCodAmount(payload, area), C.num(payload.multiplier) || 1, payload.extra_bearer === 'company' ? 'company' : 'sender', payload.is_exchange ? 1 : 0]);
   await audit(user, 'sync.order_create', 'order', id, null, { code });
   return { status: 'applied', result: { id, code } };
 }
@@ -242,7 +388,8 @@ async function applyOfficeWarehouse(user, payload) {
   const raw = await DB.get('SELECT * FROM orders WHERE id=?', [oid]);
   if (!raw) return { status: 'conflict', reason: 'شحنة غير موجودة على السيرفر.' };
   if (raw.settled) return { status: 'conflict', reason: 'الشحنة مُسوّاة ماليًا على السيرفر.' };
-  await DB.run('UPDATE orders SET warehouse_received=1, exchange_received=CASE WHEN ? THEN 1 ELSE exchange_received END, version=version+1, updated_at=CURRENT_TIMESTAMP WHERE id=?', [payload.exchange ? 1 : 0, oid]);
+  if (!isWarehousePending(raw)) return { status: 'applied', result: { order_id: oid, duplicate: true } };
+  await DB.run('UPDATE orders SET warehouse_received=1, exchange_received=CASE WHEN ? THEN 1 ELSE exchange_received END, version=version+1, updated_at=CURRENT_TIMESTAMP WHERE id=?', [payload.exchange || (raw.is_exchange && raw.status === 'delivered') ? 1 : 0, oid]);
   await audit(user, 'sync.warehouse_receive', 'order', oid, null, { exchange: !!payload.exchange });
   return { status: 'applied', result: { order_id: oid } };
 }
@@ -281,8 +428,8 @@ async function applySyncOperation(user, op) {
       outcome = user.role !== 'courier' ? { status: 'exception', reason: 'طلب تقفيلة المندوب من حساب غير مندوب.', trip_id: tripId } : await applyCourierRequestClose(user, payload, event);
     } else if (action === 'office.order_create' || action === 'order.create') {
       outcome = !['office', 'manager'].includes(user.role) ? { status: 'exception', reason: 'إنشاء أوردر صلاحية مكتب/مدير.' } : await applyOfficeOrderCreate(user, payload);
-    } else if (action === 'office.warehouse' || action === 'order.warehouse') {
-      outcome = !['office', 'manager'].includes(user.role) ? { status: 'exception', reason: 'استلام المخزن صلاحية مكتب/مدير.' } : await applyOfficeWarehouse(user, { ...payload, order_id: orderId });
+    } else if (action === 'office.warehouse' || action === 'order.warehouse' || action === 'warehouse.receive') {
+      outcome = !['warehouse', 'manager'].includes(user.role) ? { status: 'exception', reason: 'تأكيد استلام المخزن صلاحية أمين المخزن/المدير.' } : await applyOfficeWarehouse(user, { ...payload, order_id: orderId });
     } else {
       outcome = { status: 'exception', reason: 'إجراء غير مدعوم في صندوق الصادر؛ البوابات المالية (إغلاق نهائي/اعتماد تهرب/كشف راسل/تعديل مقفولة) أونلاين فقط على السيرفر.', trip_id: tripId };
     }
@@ -329,29 +476,84 @@ function mapRow(headers, cells, mapping) {
   out.is_exchange = ['1', 'true', 'نعم', 'yes'].includes(String(out.is_exchange || '').trim().toLowerCase());
   return out;
 }
-async function importMappedRows(user, mappedRows) {
-  let created = 0, skipped = 0;
-  const warnings = [];
-  for (const row of mappedRows) {
-    const code = String(row.code || '').trim();
-    if (!code) { skipped++; continue; }
-    if (await DB.get('SELECT id FROM orders WHERE code=?', [code])) { skipped++; warnings.push('مكرر: ' + code); continue; }
-    let merchantId = row.merchant_id || null;
-    if (!merchantId && row.merchant_name) {
-      const ex = await DB.get('SELECT id FROM merchants WHERE name=?', [row.merchant_name]);
-      merchantId = ex ? ex.id : await DB.insertId('INSERT INTO merchants(name) VALUES(?)', [row.merchant_name]);
-    }
-    let areaId = row.area_id || null;
-    if (!areaId && row.area_name) {
-      const ex = await DB.get('SELECT id FROM areas WHERE name=?', [row.area_name]);
-      areaId = ex ? ex.id : await DB.insertId('INSERT INTO areas(name,courier_fee_base,company_profit_base) VALUES(?,40,25)', [row.area_name]);
-    }
-    await DB.run('INSERT INTO orders(code,merchant_id,customer_name,phone,address,area_id,cod_amount,is_exchange) VALUES(?,?,?,?,?,?,?,?)',
-      [code, merchantId, row.customer_name || '', C.normalizePhone(row.phone || ''), row.address || '', areaId, C.num(row.cod_amount), row.is_exchange ? 1 : 0]);
-    created++;
+/* تحقق صفوف الاستيراد دون حفظ: هاتف مصري، سعر صفري/مفقود (مع تعويض افتراضي المنطقة)،
+   وتكرار داخل الملف أو مع شحنة موجودة. قراءات دفعية فقط (أكواد موجودة + مناطق + رواسل). */
+async function validateImportRows(mappedRows) {
+  const rows = Array.isArray(mappedRows) ? mappedRows : [];
+  const codes = rows.map(r => String(r.code || '').trim()).filter(Boolean);
+  const existingCodes = new Set();
+  for (let i = 0; i < codes.length; i += 400) {
+    const chunk = codes.slice(i, i + 400);
+    if (!chunk.length) continue;
+    (await DB.all('SELECT code FROM orders WHERE code IN (' + placeholders(chunk.length) + ')', chunk)).forEach(r => existingCodes.add(r.code));
   }
+  const [areas, merchants] = await Promise.all([DB.all('SELECT * FROM areas'), DB.all('SELECT id,name FROM merchants')]);
+  const areaById = new Map(areas.map(a => [a.id, a]));
+  const areaByName = new Map(areas.map(a => [String(a.name).trim(), a]));
+  const merchantNames = new Set(merchants.map(m => String(m.name).trim()));
+  const seen = new Set();
+  const details = rows.map((row, i) => {
+    const errors = [];
+    const warnings = [];
+    const code = String(row.code || '').trim();
+    if (!code) errors.push('كود الشحنة مفقود.');
+    else if (seen.has(code)) errors.push('تكرار الكود داخل الملف: ' + code);
+    else if (existingCodes.has(code)) errors.push('كود مكرر مع شحنة موجودة: ' + code);
+    if (code) seen.add(code);
+    const phoneCheck = validateEgyptianPhone(row.phone || '');
+    if (!phoneCheck.ok) errors.push(PHONE_ERROR);
+    const area = (row.area_id && areaById.get(Number(row.area_id))) || (row.area_name && areaByName.get(String(row.area_name).trim())) || null;
+    const defaultPrice = area ? C.num(area.default_cod_amount) : 0;
+    const codNum = C.num(row.cod_amount);
+    const effectivePrice = codNum > 0 ? codNum : defaultPrice;
+    if (effectivePrice <= 0) errors.push('السعر صفري أو مفقود.');
+    else if (codNum <= 0) warnings.push('استُخدم السعر الافتراضي للمنطقة.');
+    if (row.merchant_name && !merchantNames.has(String(row.merchant_name).trim())) warnings.push('راسل جديد سيُنشأ عند الاستيراد: ' + row.merchant_name);
+    if (row.area_name && !area) warnings.push('منطقة جديدة ستُنشأ عند الاستيراد: ' + row.area_name);
+    return { row: i + 1, code, valid: errors.length === 0, errors, warnings, phone: phoneCheck.phone, cod_amount: effectivePrice, merchant_name: row.merchant_name || '', area_name: row.area_name || '' };
+  });
+  const invalid = details.filter(d => !d.valid);
+  return {
+    total: rows.length, valid_count: details.length - invalid.length, invalid_count: invalid.length,
+    rows: details,
+    errors: invalid.map(d => ({ row: d.row, code: d.code, errors: d.errors }))
+  };
+}
+async function importMappedRows(user, mappedRows) {
+  const validation = await validateImportRows(mappedRows);
+  const [areas, merchants] = await Promise.all([DB.all('SELECT * FROM areas'), DB.all('SELECT id,name FROM merchants')]);
+  const areaById = new Map(areas.map(a => [a.id, a]));
+  const areaByName = new Map(areas.map(a => [String(a.name).trim(), a]));
+  const merchantByName = new Map(merchants.map(m => [String(m.name).trim(), m.id]));
+  let created = 0;
+  await DB.transaction(async () => {
+    for (let i = 0; i < mappedRows.length; i++) {
+      const detail = validation.rows[i];
+      if (!detail.valid) continue;
+      const row = mappedRows[i];
+      let merchantId = row.merchant_id || null;
+      if (!merchantId && row.merchant_name) {
+        const name = String(row.merchant_name).trim();
+        merchantId = merchantByName.get(name) || null;
+        if (!merchantId) { merchantId = await DB.insertId('INSERT INTO merchants(name) VALUES(?)', [name]); merchantByName.set(name, merchantId); }
+      }
+      let areaId = row.area_id || null;
+      if (!areaId && row.area_name) {
+        const name = String(row.area_name).trim();
+        const ex = areaByName.get(name);
+        areaId = ex ? ex.id : await DB.insertId('INSERT INTO areas(name,courier_fee_base,company_profit_base) VALUES(?,40,25)', [name]);
+        if (!ex) areaByName.set(name, { id: areaId, name, default_cod_amount: 0 });
+      }
+      await DB.run('INSERT INTO orders(code,merchant_id,customer_name,phone,address,area_id,cod_amount,is_exchange) VALUES(?,?,?,?,?,?,?,?)',
+        [detail.code, merchantId, row.customer_name || '', detail.phone, row.address || '', areaId, detail.cod_amount, row.is_exchange ? 1 : 0]);
+      created++;
+    }
+  });
+  const skipped = validation.invalid_count;
+  const warnings = validation.rows.flatMap(d => d.warnings.map(w => 'صف ' + d.row + ': ' + w));
+  validation.errors.forEach(e => { if (e.errors.some(x => x.includes('مكرر') || x.includes('تكرار'))) warnings.push('مكرر: ' + e.code); });
   await audit(user, 'order.import', 'order', '', null, { created, skipped });
-  return { created, skipped, warnings };
+  return { created, skipped, rejected: skipped, warnings, errors: validation.errors, validation: { total: validation.total, valid_count: validation.valid_count, invalid_count: validation.invalid_count } };
 }
 
 async function api(req, res, url) {
@@ -386,6 +588,7 @@ async function api(req, res, url) {
   const photoMatch = p.match(/^\/api\/photos\/([0-9a-f-]{36}\.(?:jpg|png))$/i);
   if (photoMatch && req.method === 'GET') {
     if (!user) return err(res, 401, 'سجل الدخول أولًا.');
+    if (user.role === 'warehouse') return err(res, 403, 'أمين المخزن لا يرى صور التهرب.');
     const name = photoMatch[1];
     const ev = await DB.get('SELECT * FROM evasion_requests WHERE photo_name=? ORDER BY id DESC LIMIT 1', [name]);
     if (!ev) return err(res, 404, 'صورة غير موجودة.');
@@ -398,34 +601,123 @@ async function api(req, res, url) {
   if (!user) return err(res, 401, 'سجل الدخول أولًا.');
 
   if (p === '/api/bootstrap' && req.method === 'GET') {
-    let orderRows = await DB.all('SELECT * FROM orders ORDER BY id DESC');
-    let orders = [];
-    for (const r of orderRows) orders.push(await orderRow(r));
-    let trips = await DB.all('SELECT * FROM trips ORDER BY id DESC');
-    if (user.role === 'courier') {
-      trips = trips.filter(t => t.courier_user_id === user.id);
-      const ids = new Set((await DB.all('SELECT order_id FROM trip_orders t JOIN trips tr ON tr.id=t.trip_id WHERE tr.courier_user_id=?', [user.id])).map(r => r.order_id));
-      orders = orders.filter(o => ids.has(o.id));
+    if (user.role === 'warehouse') {
+      // أمين المخزن: طرود عائدة فقط وبلا أي أسعار/كشوف/قيود مالية.
+      const [orderRows, tripsRaw, couriers, tripOrders, merchants, areas] = await Promise.all([
+        DB.all('SELECT * FROM orders WHERE ' + WAREHOUSE_SQL + ' ORDER BY id DESC'),
+        DB.all('SELECT id,courier_user_id,status,created_at FROM trips ORDER BY id DESC'),
+        DB.all("SELECT id,name FROM users WHERE role='courier' AND active=1 ORDER BY id"),
+        DB.all('SELECT * FROM trip_orders WHERE order_id IN (SELECT id FROM orders WHERE ' + WAREHOUSE_SQL + ') ORDER BY id'),
+        DB.all('SELECT id,name FROM merchants ORDER BY id'),
+        DB.all('SELECT id,name FROM areas ORDER BY id')
+      ]);
+      const orders = await warehouseRowsBatch(orderRows);
+      return send(res, 200, {
+        ok: true, user, merchants, areas,
+        couriers, users: [], orders, trips: tripsRaw, trip_orders: tripOrders,
+        evasion_requests: [], ledger: [], statements: [], audit: [], import_templates: [],
+        sync_exceptions: [], sync_conflicts: [], settings: {}, daily: null,
+        storage_driver: storage.DRIVER, database: DB.isPg ? 'postgres' : 'sqlite'
+      });
     }
-    const settingsRows = await DB.all('SELECT key,value FROM settings');
+    const courierScope = user.role === 'courier';
+    const [orderRows, tripsRaw, merchants, areas, couriers, users, tripOrdersAll, evasionRows, ledger, statements, settings] = await Promise.all([
+      courierScope
+        ? DB.all('SELECT o.* FROM orders o WHERE o.id IN (SELECT t.order_id FROM trip_orders t JOIN trips tr ON tr.id=t.trip_id WHERE tr.courier_user_id=?) ORDER BY o.id DESC', [user.id])
+        : DB.all('SELECT * FROM orders ORDER BY id DESC'),
+      courierScope ? DB.all('SELECT * FROM trips WHERE courier_user_id=? ORDER BY id DESC', [user.id]) : DB.all('SELECT * FROM trips ORDER BY id DESC'),
+      DB.all('SELECT * FROM merchants ORDER BY id'),
+      DB.all('SELECT * FROM areas ORDER BY id'),
+      DB.all("SELECT id,username,name,phone FROM users WHERE role='courier' AND active=1 ORDER BY id"),
+      user.role === 'manager' ? DB.all('SELECT id,username,phone,name,role,active,created_at FROM users ORDER BY id') : Promise.resolve([]),
+      DB.all('SELECT * FROM trip_orders ORDER BY id'),
+      DB.all('SELECT * FROM evasion_requests ORDER BY id DESC'),
+      DB.all('SELECT * FROM courier_ledger ORDER BY id DESC'),
+      DB.all('SELECT * FROM merchant_statements ORDER BY id DESC'),
+      settingsMap()
+    ]);
+    const orders = await orderRowsBatch(orderRows);
+    const officeLike = ['manager', 'office'].includes(user.role);
+    const [audit, importTemplates, syncExceptions, daily] = await Promise.all([
+      officeLike ? DB.all('SELECT * FROM audit_logs ORDER BY id DESC LIMIT 100') : Promise.resolve([]),
+      DB.all('SELECT * FROM import_templates ORDER BY id DESC'),
+      officeLike ? DB.all("SELECT * FROM sync_exceptions WHERE status='open' ORDER BY id DESC LIMIT 100") : Promise.resolve([]),
+      ['manager', 'office', 'followup'].includes(user.role) ? dailyDashboard() : Promise.resolve(null)
+    ]);
     return send(res, 200, {
-      ok: true, user,
-      merchants: await DB.all('SELECT * FROM merchants ORDER BY id'),
-      areas: await DB.all('SELECT * FROM areas ORDER BY id'),
-      couriers: await DB.all("SELECT id,username,name,phone FROM users WHERE role='courier' AND active=1 ORDER BY id"),
-      users: user.role === 'manager' ? await DB.all('SELECT id,username,phone,name,role,active,created_at FROM users ORDER BY id') : [],
-      orders, trips,
-      trip_orders: await DB.all('SELECT * FROM trip_orders ORDER BY id'),
-      evasion_requests: (await DB.all('SELECT * FROM evasion_requests ORDER BY id DESC')).map(e => ({ ...e, photo_path: e.photo_name ? '/api/photos/' + e.photo_name : '' })),
-      ledger: await DB.all('SELECT * FROM courier_ledger ORDER BY id DESC'),
-      statements: await DB.all('SELECT * FROM merchant_statements ORDER BY id DESC'),
-      audit: ['manager', 'office'].includes(user.role) ? await DB.all('SELECT * FROM audit_logs ORDER BY id DESC LIMIT 100') : [],
-      import_templates: await DB.all('SELECT * FROM import_templates ORDER BY id DESC'),
-      sync_exceptions: ['manager', 'office'].includes(user.role) ? await DB.all("SELECT * FROM sync_exceptions WHERE status='open' ORDER BY id DESC LIMIT 100") : [],
-      sync_conflicts: ['manager', 'office'].includes(user.role) ? await DB.all("SELECT * FROM sync_exceptions WHERE status='open' ORDER BY id DESC LIMIT 100") : [],
-      settings: Object.fromEntries(settingsRows.map(r => [r.key, r.value])),
+      ok: true, user, merchants, areas, couriers, users,
+      orders, trips: tripsRaw, trip_orders: tripOrdersAll,
+      evasion_requests: evasionRows.map(e => ({ ...e, photo_path: e.photo_name ? '/api/photos/' + e.photo_name : '' })),
+      ledger, statements, audit, import_templates: importTemplates,
+      sync_exceptions: syncExceptions, sync_conflicts: syncExceptions,
+      settings, daily,
       storage_driver: storage.DRIVER, database: DB.isPg ? 'postgres' : 'sqlite'
     });
+  }
+
+  if (p === '/api/dashboard/daily' && req.method === 'GET') {
+    if (!requireRole(res, user, ['manager', 'office', 'followup'])) return;
+    const dateParam = url.searchParams.get('date') || undefined;
+    if (dateParam && !/^\d{4}-\d{2}-\d{2}$/.test(dateParam)) return err(res, 400, 'تاريخ اليومية بصيغة YYYY-MM-DD بتوقيت القاهرة.');
+    try { return send(res, 200, { ok: true, daily: await dailyDashboard(dateParam) }); }
+    catch (e) { return err(res, 400, 'تاريخ يومية غير صالح بتوقيت القاهرة.'); }
+  }
+
+  if (p === '/api/orders' && req.method === 'GET') {
+    const pg = parsePagination(url);
+    const where = [];
+    const params = [];
+    if (user.role === 'warehouse') where.push(WAREHOUSE_SQL);
+    if (user.role === 'courier') { where.push('id IN (SELECT t.order_id FROM trip_orders t JOIN trips tr ON tr.id=t.trip_id WHERE tr.courier_user_id=?)'); params.push(user.id); }
+    const status = url.searchParams.get('status');
+    if (status) { where.push('status=?'); params.push(status); }
+    if (url.searchParams.get('merchant_id')) { where.push('merchant_id=?'); params.push(Number(url.searchParams.get('merchant_id'))); }
+    if (url.searchParams.get('area_id')) { where.push('area_id=?'); params.push(Number(url.searchParams.get('area_id'))); }
+    if (url.searchParams.get('settled') === '1') where.push('settled=1');
+    if (url.searchParams.get('settled') === '0') where.push('settled=0');
+    if (url.searchParams.get('warehouse_pending') === '1') where.push(WAREHOUSE_PENDING_SQL);
+    if (url.searchParams.get('created_from')) { where.push('created_at>=?'); params.push(url.searchParams.get('created_from')); }
+    if (url.searchParams.get('created_to')) { where.push('created_at<?'); params.push(url.searchParams.get('created_to')); }
+    const q = String(url.searchParams.get('q') || '').trim();
+    if (q) { where.push('(code LIKE ? OR customer_name LIKE ? OR phone LIKE ?)'); params.push('%' + q + '%', '%' + q + '%', '%' + q + '%'); }
+    const whereSql = where.length ? ' WHERE ' + where.join(' AND ') : '';
+    const total = (await DB.get('SELECT COUNT(*) c FROM orders' + whereSql, params)).c;
+    const rows = await DB.all('SELECT * FROM orders' + whereSql + ' ORDER BY id DESC LIMIT ? OFFSET ?', [...params, pg.pageSize, pg.offset]);
+    const orders = user.role === 'warehouse' ? await warehouseRowsBatch(rows) : await orderRowsBatch(rows);
+    return send(res, 200, { ok: true, orders, ...pageMeta(total, pg) });
+  }
+
+  if (p === '/api/warehouse/queue' && req.method === 'GET') {
+    if (!requireRole(res, user, ['warehouse', 'manager', 'office'])) return;
+    const pg = parsePagination(url);
+    const where = [WAREHOUSE_PENDING_SQL];
+    const params = [];
+    if (url.searchParams.get('status')) { where.push('status=?'); params.push(url.searchParams.get('status')); }
+    const q = String(url.searchParams.get('q') || '').trim();
+    if (q) { where.push('(code LIKE ? OR customer_name LIKE ? OR phone LIKE ?)'); params.push('%' + q + '%', '%' + q + '%', '%' + q + '%'); }
+    const whereSql = ' WHERE ' + where.join(' AND ');
+    const total = (await DB.get('SELECT COUNT(*) c FROM orders' + whereSql, params)).c;
+    const rows = await DB.all('SELECT * FROM orders' + whereSql + ' ORDER BY id DESC LIMIT ? OFFSET ?', [...params, pg.pageSize, pg.offset]);
+    return send(res, 200, { ok: true, orders: await warehouseRowsBatch(rows), ...pageMeta(total, pg) });
+  }
+
+  if (p === '/api/audit' && req.method === 'GET') {
+    if (!requireRole(res, user, ['manager', 'office'])) return;
+    const pg = parsePagination(url);
+    const where = [];
+    const params = [];
+    if (url.searchParams.get('entity')) { where.push('entity=?'); params.push(url.searchParams.get('entity')); }
+    if (url.searchParams.get('entity_id')) { where.push('entity_id=?'); params.push(url.searchParams.get('entity_id')); }
+    if (url.searchParams.get('action')) { where.push('action=?'); params.push(url.searchParams.get('action')); }
+    if (url.searchParams.get('user_id')) { where.push('user_id=?'); params.push(Number(url.searchParams.get('user_id'))); }
+    if (url.searchParams.get('created_from')) { where.push('created_at>=?'); params.push(url.searchParams.get('created_from')); }
+    if (url.searchParams.get('created_to')) { where.push('created_at<?'); params.push(url.searchParams.get('created_to')); }
+    const q = String(url.searchParams.get('q') || '').trim();
+    if (q) { where.push('(action LIKE ? OR user_name LIKE ? OR reason LIKE ?)'); params.push('%' + q + '%', '%' + q + '%', '%' + q + '%'); }
+    const whereSql = where.length ? ' WHERE ' + where.join(' AND ') : '';
+    const total = (await DB.get('SELECT COUNT(*) c FROM audit_logs' + whereSql, params)).c;
+    const audit = await DB.all('SELECT * FROM audit_logs' + whereSql + ' ORDER BY id DESC LIMIT ? OFFSET ?', [...params, pg.pageSize, pg.offset]);
+    return send(res, 200, { ok: true, audit, ...pageMeta(total, pg) });
   }
 
   if (p === '/api/sync/batch' && req.method === 'POST') {
@@ -458,7 +750,7 @@ async function api(req, res, url) {
     const b = await readBody(req);
     const username = String(b.username || '').trim();
     const role = String(b.role || '');
-    if (!username || !String(b.name || '').trim() || !['manager', 'office', 'followup', 'courier'].includes(role)) return err(res, 400, 'اسم المستخدم والاسم والدور مطلوبة.');
+    if (!username || !String(b.name || '').trim() || !['manager', 'office', 'followup', 'courier', 'warehouse'].includes(role)) return err(res, 400, 'اسم المستخدم والاسم والدور مطلوبة.');
     if (String(b.password || '').length < 8) return err(res, 400, 'كلمة المرور 8 أحرف على الأقل.');
     if (await DB.get('SELECT id FROM users WHERE username=?', [username])) return err(res, 400, 'اسم المستخدم موجود.');
     const id = await DB.insertId('INSERT INTO users(username,phone,name,role,password_hash) VALUES(?,?,?,?,?)', [username, C.normalizePhone(b.phone || ''), b.name, role, hashPw(b.password)]);
@@ -505,8 +797,21 @@ async function api(req, res, url) {
   if (p === '/api/areas' && req.method === 'POST') {
     if (!requireRole(res, user, ['office', 'manager'])) return;
     const b = await readBody(req); if (!String(b.name || '').trim()) return err(res, 400, 'اسم المنطقة مطلوب.');
-    const id = await DB.insertId('INSERT INTO areas(name,courier_fee_base,company_profit_base) VALUES(?,?,?)', [b.name, C.num(b.courier_fee_base), C.num(b.company_profit_base)]);
+    const id = await DB.insertId('INSERT INTO areas(name,courier_fee_base,company_profit_base,default_cod_amount) VALUES(?,?,?,?)', [b.name, C.num(b.courier_fee_base), C.num(b.company_profit_base), C.num(b.default_cod_amount ?? b.default_price ?? b.default_cod)]);
     return send(res, 200, { ok: true, id });
+  }
+  const areaMatch = p.match(/^\/api\/areas\/(\d+)$/);
+  if (areaMatch && (req.method === 'PUT' || req.method === 'PATCH' || req.method === 'POST')) {
+    if (!requireRole(res, user, ['office', 'manager'])) return;
+    const area = await DB.get('SELECT * FROM areas WHERE id=?', [Number(areaMatch[1])]);
+    if (!area) return err(res, 404, 'منطقة غير موجودة.');
+    const b = await readBody(req);
+    await DB.run('UPDATE areas SET name=?, courier_fee_base=?, company_profit_base=?, default_cod_amount=? WHERE id=?',
+      [String(b.name || area.name), b.courier_fee_base != null ? C.num(b.courier_fee_base) : area.courier_fee_base,
+       b.company_profit_base != null ? C.num(b.company_profit_base) : area.company_profit_base,
+       (b.default_cod_amount ?? b.default_price ?? b.default_cod) != null ? C.num(b.default_cod_amount ?? b.default_price ?? b.default_cod) : (area.default_cod_amount || 0), area.id]);
+    await audit(user, 'area.update', 'area', area.id, area, b);
+    return send(res, 200, { ok: true, area: await DB.get('SELECT * FROM areas WHERE id=?', [area.id]) });
   }
   if (p === '/api/orders' && req.method === 'POST') {
     if (!requireRole(res, user, ['office', 'manager'])) return;
@@ -516,10 +821,13 @@ async function api(req, res, url) {
       if (r.status === 'conflict' || r.status === 'error') return err(res, 400, r.reason || 'تعارض إنشاء.');
       return send(res, 200, { ok: true, ...(r.result || {}), sync_status: r.status });
     }
+    const phoneCheck = validateEgyptianPhone(b.phone || '');
+    if (!phoneCheck.ok) return err(res, 400, PHONE_ERROR);
     const code = String(b.code || '').trim() || ('S' + Date.now().toString(36).toUpperCase());
     if (await DB.get('SELECT id FROM orders WHERE code=?', [code])) return err(res, 400, 'كود الشحنة مكرر: ' + code);
+    const area = b.area_id ? await DB.get('SELECT * FROM areas WHERE id=?', [b.area_id]) : null;
     const id = await DB.insertId('INSERT INTO orders(code,merchant_id,customer_name,phone,address,area_id,cod_amount,multiplier,extra_bearer,is_exchange) VALUES(?,?,?,?,?,?,?,?,?,?)',
-      [code, b.merchant_id || null, b.customer_name || '', C.normalizePhone(b.phone || ''), b.address || '', b.area_id || null, C.num(b.cod_amount), C.num(b.multiplier) || 1, b.extra_bearer === 'company' ? 'company' : 'sender', b.is_exchange ? 1 : 0]);
+      [code, b.merchant_id || null, b.customer_name || '', phoneCheck.phone, b.address || '', b.area_id || null, resolveCodAmount(b, area), C.num(b.multiplier) || 1, b.extra_bearer === 'company' ? 'company' : 'sender', b.is_exchange ? 1 : 0]);
     await audit(user, 'order.create', 'order', id, null, { code });
     return send(res, 200, { ok: true, id, code });
   }
@@ -527,8 +835,27 @@ async function api(req, res, url) {
     if (!requireRole(res, user, ['office', 'manager'])) return;
     const b = await readBody(req);
     const rows = Array.isArray(b.rows) ? b.rows : [];
+    if (b.preview || b.mode === 'preview') return send(res, 200, { ok: true, preview: true, ...(await validateImportRows(rows)) });
     const result = await importMappedRows(user, rows);
     return send(res, 200, { ok: true, ...result });
+  }
+  if (p === '/api/import/preview' && req.method === 'POST') {
+    if (!requireRole(res, user, ['office', 'manager'])) return;
+    const b = await readBody(req);
+    let mapped;
+    if (Array.isArray(b.headers)) {
+      const headers = b.headers.map(h => String(h || ''));
+      let mapping = b.mapping && typeof b.mapping === 'object' ? b.mapping : null;
+      if (b.template_id) {
+        const template = await DB.get('SELECT * FROM import_templates WHERE id=?', [Number(b.template_id)]);
+        if (template) mapping = JSON.parse(template.mapping_json);
+      }
+      if (!mapping) mapping = autoMapping(headers);
+      mapped = (Array.isArray(b.rows) ? b.rows.slice(0, 2000) : []).map(cells => mapRow(headers, Array.isArray(cells) ? cells : [], mapping));
+      return send(res, 200, { ok: true, preview: true, headers, mapping, ...(await validateImportRows(mapped)) });
+    }
+    mapped = Array.isArray(b.rows) ? b.rows : [];
+    return send(res, 200, { ok: true, preview: true, ...(await validateImportRows(mapped)) });
   }
   if (p === '/api/import/xlsx' && req.method === 'POST') {
     if (!requireRole(res, user, ['office', 'manager'])) return;
@@ -543,13 +870,15 @@ async function api(req, res, url) {
       if (template) mapping = JSON.parse(template.mapping_json);
     }
     if (!mapping) mapping = autoMapping(sheet.headers);
-    if (b.save_template_name) {
+    const preview = !!(b.preview || b.mode === 'preview');
+    if (b.save_template_name && !preview) {
       const merchantName = String(b.template_merchant_name || '');
       const existing = await DB.get('SELECT id FROM import_templates WHERE name=? AND merchant_name=?', [String(b.save_template_name), merchantName]);
       if (existing) await DB.run('UPDATE import_templates SET mapping_json=?, created_by=? WHERE id=?', [JSON.stringify(mapping), user.name, existing.id]);
       else await DB.insertId('INSERT INTO import_templates(name,merchant_name,mapping_json,created_by) VALUES(?,?,?,?)', [String(b.save_template_name), merchantName, JSON.stringify(mapping), user.name]);
     }
     const mapped = sheet.rows.map(cells => mapRow(sheet.headers, cells, mapping));
+    if (preview) return send(res, 200, { ok: true, preview: true, sheet: sheet.name, headers: sheet.headers, mapping, ...(await validateImportRows(mapped)) });
     const result = await importMappedRows(user, mapped);
     return send(res, 200, { ok: true, sheet: sheet.name, headers: sheet.headers, mapping, ...result });
   }
@@ -566,13 +895,15 @@ async function api(req, res, url) {
       if (template) mapping = JSON.parse(template.mapping_json);
     }
     if (!mapping) mapping = autoMapping(headers);
-    if (b.save_template_name) {
+    const preview = !!(b.preview || b.mode === 'preview');
+    if (b.save_template_name && !preview) {
       const merchantName = String(b.template_merchant_name || '');
       const existing = await DB.get('SELECT id FROM import_templates WHERE name=? AND merchant_name=?', [String(b.save_template_name), merchantName]);
       if (existing) await DB.run('UPDATE import_templates SET mapping_json=?, created_by=? WHERE id=?', [JSON.stringify(mapping), user.name, existing.id]);
       else await DB.insertId('INSERT INTO import_templates(name,merchant_name,mapping_json,created_by) VALUES(?,?,?,?)', [String(b.save_template_name), merchantName, JSON.stringify(mapping), user.name]);
     }
     const mapped = rows.map(cells => mapRow(headers, Array.isArray(cells) ? cells : [], mapping));
+    if (preview) return send(res, 200, { ok: true, preview: true, headers, mapping, ...(await validateImportRows(mapped)) });
     const result = await importMappedRows(user, mapped);
     return send(res, 200, { ok: true, headers, mapping, ...result });
   }
@@ -584,17 +915,40 @@ async function api(req, res, url) {
     return send(res, 200, { ok: true, id });
   }
 
-  const orderMatch = p.match(/^\/api\/orders\/(\d+)\/(status|warehouse|cod|partial)$/);
+  const orderMatch = p.match(/^\/api\/orders\/(\d+)\/(status|warehouse|cod|partial|edit)$/);
   if (orderMatch && req.method === 'POST') {
     const oid = Number(orderMatch[1]); const kind = orderMatch[2]; const b = await readBody(req);
     const raw = await DB.get('SELECT * FROM orders WHERE id=?', [oid]); if (!raw) return err(res, 404, 'شحنة غير موجودة.');
     const o = await orderRow(raw);
     if (o.settled) return err(res, 400, 'الشحنة مُسوّاة (SETTLED) ولا تُعدّل.');
     if (kind === 'warehouse') {
-      if (!requireRole(res, user, ['office', 'manager'])) return;
-      await DB.run('UPDATE orders SET warehouse_received=1, exchange_received=CASE WHEN ? THEN 1 ELSE exchange_received END, version=version+1, updated_at=CURRENT_TIMESTAMP WHERE id=?', [b.exchange ? 1 : 0, oid]);
+      if (!requireRole(res, user, ['warehouse', 'manager'])) return;
+      if (!isWarehousePending(raw)) return send(res, 200, { ok: true, duplicate: true, warehouse_received: !!raw.warehouse_received, exchange_received: !!raw.exchange_received });
+      await DB.run('UPDATE orders SET warehouse_received=1, exchange_received=CASE WHEN ? THEN 1 ELSE exchange_received END, version=version+1, updated_at=CURRENT_TIMESTAMP WHERE id=?', [b.exchange || (raw.is_exchange && raw.status === 'delivered') ? 1 : 0, oid]);
       await audit(user, 'order.warehouse_receive', 'order', oid, null, b);
       return send(res, 200, { ok: true });
+    }
+    if (kind === 'edit') {
+      if (!requireRole(res, user, ['office', 'manager'])) return;
+      let phone = raw.phone;
+      if (b.phone !== undefined) {
+        const phoneCheck = validateEgyptianPhone(b.phone || '');
+        if (!phoneCheck.ok) return err(res, 400, PHONE_ERROR);
+        phone = phoneCheck.phone;
+      }
+      await DB.run('UPDATE orders SET merchant_id=?, customer_name=?, phone=?, address=?, area_id=?, cod_amount=?, actual_collected_amount=CASE WHEN status=? AND ?<>0 THEN ? ELSE actual_collected_amount END, multiplier=?, extra_bearer=?, is_exchange=?, version=version+1, updated_at=CURRENT_TIMESTAMP WHERE id=?',
+        [b.merchant_id !== undefined ? (b.merchant_id || null) : raw.merchant_id,
+         b.customer_name !== undefined ? String(b.customer_name) : raw.customer_name,
+         phone,
+         b.address !== undefined ? String(b.address) : raw.address,
+         b.area_id !== undefined ? (b.area_id || null) : raw.area_id,
+         b.cod_amount !== undefined ? C.num(b.cod_amount) : raw.cod_amount,
+         'delivered', b.cod_amount !== undefined ? 1 : 0, b.cod_amount !== undefined ? C.num(b.cod_amount) : raw.cod_amount,
+         b.multiplier !== undefined ? (C.num(b.multiplier) || 1) : raw.multiplier,
+         b.extra_bearer !== undefined ? (b.extra_bearer === 'company' ? 'company' : 'sender') : raw.extra_bearer,
+         b.is_exchange !== undefined ? (b.is_exchange ? 1 : 0) : raw.is_exchange, oid]);
+      await audit(user, 'order.edit', 'order', oid, { phone: raw.phone, cod_amount: raw.cod_amount }, b, b.reason || '');
+      return send(res, 200, { ok: true, order: await orderRow(await DB.get('SELECT * FROM orders WHERE id=?', [oid])) });
     }
     if (kind === 'cod') {
       if (!requireRole(res, user, ['office', 'manager'])) return;
@@ -644,16 +998,35 @@ async function api(req, res, url) {
     if (!requireOnlineGate(req, res)) return;
     if (!requireRole(res, user, ['followup', 'manager'])) return;
     const b = await readBody(req); const ev = await DB.get('SELECT * FROM evasion_requests WHERE id=?', [Number(evMatch[1])]);
-    if (!ev || ev.status !== 'pending') return err(res, 400, 'طلب تهرب غير معلق.');
+    if (!ev) return err(res, 404, 'طلب تهرب غير موجود.');
+    const scope = 'evasion.decision:' + ev.id;
+    const idemKey = idempotencyKeyOf(req, b);
+    const hash = requestHash({ decision: b.decision || '', reject_target: b.reject_target || '' });
+    if (await replayIdempotent(res, scope, idemKey, hash)) return;
+    const requested = b.decision === 'approve' ? 'approved' : 'rejected';
+    if (ev.status !== 'pending') {
+      // حالة منتهية: نفس القرار يعيد النتيجة دون تنفيذ مزدوج، وقرار مخالف يُرفض مع إظهار المحسوم.
+      if (ev.status === requested) return send(res, 200, { ok: true, duplicate: true, status: ev.status, decision: b.decision, reviewed_by: ev.reviewed_by });
+      return send(res, 409, { ok: false, duplicate: true, status: ev.status, error: 'طلب التهرب محسوم بالفعل (' + ev.status + ')؛ لم يُنفَّذ قرار جديد.' });
+    }
+    let applied = false;
     if (b.decision === 'approve') {
-      await DB.run("UPDATE evasion_requests SET status='approved', reviewed_by=?, reviewed_at=CURRENT_TIMESTAMP WHERE id=?", [user.name, ev.id]);
+      const upd = await DB.run("UPDATE evasion_requests SET status='approved', reviewed_by=?, reviewed_at=CURRENT_TIMESTAMP WHERE id=? AND status='pending'", [user.name, ev.id]);
+      applied = upd.changes === 1;
     } else {
       const target = b.reject_target === 'returned' ? 'returned' : 'postponed';
-      await DB.run("UPDATE evasion_requests SET status='rejected', reviewed_by=?, reviewed_at=CURRENT_TIMESTAMP, reject_target=? WHERE id=?", [user.name, target, ev.id]);
-      await DB.run('UPDATE orders SET status=?, postpone_count=postpone_count+CASE WHEN ?=? THEN 1 ELSE 0 END, version=version+1 WHERE id=?', [target, target, 'postponed', ev.order_id]);
+      const upd = await DB.run("UPDATE evasion_requests SET status='rejected', reviewed_by=?, reviewed_at=CURRENT_TIMESTAMP, reject_target=? WHERE id=? AND status='pending'", [user.name, target, ev.id]);
+      applied = upd.changes === 1;
+      if (applied) await DB.run('UPDATE orders SET status=?, postpone_count=postpone_count+CASE WHEN ?=? THEN 1 ELSE 0 END, version=version+1 WHERE id=?', [target, target, 'postponed', ev.order_id]);
     }
+    if (!applied) {
+      const fresh = await DB.get('SELECT * FROM evasion_requests WHERE id=?', [ev.id]);
+      return send(res, 200, { ok: true, duplicate: true, status: fresh.status, reviewed_by: fresh.reviewed_by });
+    }
+    const response = { ok: true, status: requested, decision: b.decision };
+    await storeIdempotent(scope, idemKey, user, hash, response);
     await audit(user, 'evasion.decision', 'evasion', ev.id, null, b);
-    return send(res, 200, { ok: true });
+    return send(res, 200, response);
   }
   if (p === '/api/trips' && req.method === 'POST') {
     if (!requireRole(res, user, ['office', 'manager'])) return;
@@ -661,7 +1034,7 @@ async function api(req, res, url) {
     const courier = await DB.get("SELECT id FROM users WHERE id=? AND role='courier' AND active=1", [b.courier_user_id]);
     if (!courier) return err(res, 400, 'مندوب غير صالح.');
     const tid = await DB.insertId('INSERT INTO trips(courier_user_id) VALUES(?)', [b.courier_user_id]);
-    for (const oid of b.order_ids || []) await assignOrder(tid, Number(oid));
+    await assignOrdersBatch(tid, b.order_ids || []);
     await audit(user, 'trip.create', 'trip', tid, null, b);
     return send(res, 200, { ok: true, id: tid });
   }
@@ -670,6 +1043,7 @@ async function api(req, res, url) {
     const tid = Number(tripMatch[1]); const kind = tripMatch[2];
     const trip = await DB.get('SELECT * FROM trips WHERE id=?', [tid]); if (!trip) return err(res, 404, 'رحلة غير موجودة.');
     if (kind === 'closing-preview' && req.method === 'GET') {
+      if (user.role === 'warehouse') return err(res, 403, 'أمين المخزن لا يرى تقفيلات مالية.');
       if (user.role === 'courier' && trip.courier_user_id !== user.id) return err(res, 403, 'ليست رحلتك.');
       return send(res, 200, { ok: true, preview: await closingFor(tid), trip, blockers: await tripCloseBlockers(tid) });
     }
@@ -677,7 +1051,7 @@ async function api(req, res, url) {
     if (kind === 'assign') {
       if (!requireRole(res, user, ['office', 'manager'])) return;
       if (trip.status !== 'active') return err(res, 400, 'الإسناد لرحلة نشطة فقط.');
-      let n = 0; for (const oid of b.order_ids || []) if (await assignOrder(tid, Number(oid))) n++;
+      const n = await assignOrdersBatch(tid, b.order_ids || []);
       await audit(user, 'trip.assign', 'trip', tid, null, { assigned: n });
       return send(res, 200, { ok: true, assigned: n });
     }
@@ -699,6 +1073,16 @@ async function api(req, res, url) {
     if (kind === 'confirm-close') {
       if (!requireOnlineGate(req, res)) return;
       if (!requireRole(res, user, ['office', 'manager'])) return;
+      const scope = 'trip.confirm_close:' + tid;
+      const idemKey = idempotencyKeyOf(req, b);
+      const hash = requestHash({ cash_received: b.cash_received ?? null });
+      if (await replayIdempotent(res, scope, idemKey, hash)) return;
+      if (trip.status === 'closed') {
+        // حالة منتهية: إعادة النتيجة دون قيود مكررة.
+        const response = { ok: true, duplicate: true, already_closed: true, summary: await closingFor(tid), cash_received: trip.cash_received, cash_shortage: trip.cash_shortage };
+        await storeIdempotent(scope, idemKey, user, hash, response);
+        return send(res, 200, response);
+      }
       if (trip.status !== 'awaiting_close') return err(res, 400, 'الرحلة ليست بانتظار التقفيلة.');
       const blockers = await tripCloseBlockers(tid);
       if (blockers.length) return err(res, 400, 'الإغلاق النهائي ممنوع: ' + blockers.join('؛ '));
@@ -708,15 +1092,25 @@ async function api(req, res, url) {
       const cashReceived = b.cash_received == null ? r.courierRemitToOffice : C.num(b.cash_received);
       const shortage = C.round2(r.courierRemitToOffice - cashReceived);
       if (shortage > 0 && await setting('cash_shortage_policy') === 'reject') return err(res, 400, 'عجز كاش ' + shortage + ' والإعداد يرفض الإغلاق مع العجز.');
+      let applied = false;
       await DB.transaction(async () => {
-        await DB.run("UPDATE trips SET status='closed', closed_by=?, closed_at=CURRENT_TIMESTAMP, cash_received=?, cash_shortage=? WHERE id=?", [user.name, cashReceived, Math.max(shortage, 0), tid]);
+        // حارس ذري: طلبان متوازيان لا يمر منهما إلا واحد، فلا تتكرر قيود العجز/التسوية.
+        const upd = await DB.run("UPDATE trips SET status='closed', closed_by=?, closed_at=CURRENT_TIMESTAMP, cash_received=?, cash_shortage=? WHERE id=? AND status='awaiting_close'", [user.name, cashReceived, Math.max(shortage, 0), tid]);
+        applied = upd.changes === 1;
+        if (!applied) return;
         await DB.run('UPDATE trip_orders SET closed_at=CURRENT_TIMESTAMP WHERE trip_id=?', [tid]);
         await DB.run('UPDATE orders SET settled_in_trip_id=? WHERE id IN (SELECT order_id FROM trip_orders WHERE trip_id=?)', [tid, tid]);
         await DB.run('UPDATE courier_ledger SET settled_by_trip_id=? WHERE courier_user_id=? AND settled_by_trip_id IS NULL', [tid, trip.courier_user_id]);
         if (shortage !== 0) await DB.run('INSERT INTO courier_ledger(courier_user_id,trip_id,amount,reason,created_by,settled_by_trip_id) VALUES(?,?,?,?,?,NULL)', [trip.courier_user_id, tid, shortage, shortage > 0 ? 'عجز كاش عند تقفيلة الرحلة' : 'زيادة كاش عند تقفيلة الرحلة', user.name]);
       });
+      if (!applied) {
+        const fresh = await DB.get('SELECT * FROM trips WHERE id=?', [tid]);
+        return send(res, 200, { ok: true, duplicate: true, already_closed: true, summary: await closingFor(tid), cash_received: fresh.cash_received, cash_shortage: fresh.cash_shortage });
+      }
+      const response = { ok: true, summary: await closingFor(tid), cash_shortage: Math.max(shortage, 0) };
+      await storeIdempotent(scope, idemKey, user, hash, response);
       await audit(user, 'trip.confirm_close', 'trip', tid, null, { cashReceived, shortage });
-      return send(res, 200, { ok: true, summary: await closingFor(tid), cash_shortage: Math.max(shortage, 0) });
+      return send(res, 200, response);
     }
     if (kind === 'edit-closed') {
       if (!requireOnlineGate(req, res)) return;
@@ -740,24 +1134,40 @@ async function api(req, res, url) {
   if (stmtMatch) {
     if (!requireRole(res, user, ['office', 'manager'])) return;
     const mid = Number(stmtMatch[1]); const merchant = await DB.get('SELECT * FROM merchants WHERE id=?', [mid]); if (!merchant) return err(res, 404, 'راسل غير موجود.');
-    const rowsRaw = [];
-    for (const r of await DB.all('SELECT * FROM orders WHERE merchant_id=? AND settled_in_trip_id IS NOT NULL AND statement_id IS NULL ORDER BY id', [mid])) rowsRaw.push(await orderRow(r));
+    const rowsRaw = await orderRowsBatch(await DB.all('SELECT * FROM orders WHERE merchant_id=? AND settled_in_trip_id IS NOT NULL AND statement_id IS NULL ORDER BY id', [mid]));
     const rows = rowsRaw.map(o => ({ code: o.code, status: o.status, cod_amount: o.money.cod_amount, actual_collected_amount: o.money.actual_collected_amount, office_service_fee: o.money.office_charged, multiplier: o.money.multiplier, merchant_net: o.money.merchant_net }));
     const periodNet = C.round2(rows.reduce((s, r) => s + r.merchant_net, 0));
     const closing = C.round2(merchant.opening_balance + periodNet);
     if (stmtMatch[2] === 'statement') return send(res, 200, { ok: true, merchant, rows, opening_balance: merchant.opening_balance, period_net: periodNet, closing_balance: closing });
     if (!requireOnlineGate(req, res)) return;
     const b = await readBody(req);
+    const scope = 'merchant.close_statement:' + mid;
+    const idemKey = idempotencyKeyOf(req, b);
+    const hash = requestHash({ negative_action: b.negative_action || '' });
+    if (await replayIdempotent(res, scope, idemKey, hash)) return;
+    if (!rowsRaw.length) {
+      // لا شحنات جديدة: تكرار إغلاق سابق يعيد آخر كشف دون إنشاء كشف فارغ مكرر.
+      const last = await DB.get('SELECT * FROM merchant_statements WHERE merchant_id=? ORDER BY id DESC LIMIT 1', [mid]);
+      if (last) return send(res, 200, { ok: true, duplicate: true, statement_id: last.id, closing_balance: last.closing_balance, next_opening_balance: last.next_opening_balance, collection_from_sender: last.collection_from_sender, rows: [] });
+      return err(res, 400, 'لا توجد شحنات مُسوّاة بانتظار إنشاء كشف لهذا الراسل.');
+    }
     let nextOpening = closing, collection = 0;
     if (closing < 0 && b.negative_action === 'collect') { collection = C.round2(-closing); nextOpening = 0; }
     let sid;
     await DB.transaction(async () => {
       sid = await DB.insertId('INSERT INTO merchant_statements(merchant_id,opening_balance,period_net,closing_balance,next_opening_balance,collection_from_sender,closed_by) VALUES(?,?,?,?,?,?,?)', [mid, merchant.opening_balance, periodNet, closing, nextOpening, collection, user.name]);
-      for (const o of rowsRaw) await DB.run('UPDATE orders SET settled=1, statement_id=?, version=version+1 WHERE id=?', [sid, o.id]);
+      let settledCount = 0;
+      for (const o of rowsRaw) {
+        const upd = await DB.run('UPDATE orders SET settled=1, statement_id=?, version=version+1 WHERE id=? AND statement_id IS NULL', [sid, o.id]);
+        settledCount += upd.changes;
+      }
+      if (settledCount !== rowsRaw.length) throw new Error('كشف متزامن سوّى بعض الشحنات؛ أُجهض الإنشاء المكرر.');
       await DB.run('UPDATE merchants SET opening_balance=? WHERE id=?', [nextOpening, mid]);
     });
+    const response = { ok: true, statement_id: sid, closing_balance: closing, next_opening_balance: nextOpening, collection_from_sender: collection, rows };
+    await storeIdempotent(scope, idemKey, user, hash, response);
     await audit(user, 'merchant.close_statement', 'merchant', mid, null, { statement_id: sid, closing });
-    return send(res, 200, { ok: true, statement_id: sid, closing_balance: closing, next_opening_balance: nextOpening, collection_from_sender: collection, rows });
+    return send(res, 200, response);
   }
   if (p === '/api/sync/photos' && req.method === 'POST') {
     if (!requireRole(res, user, ['courier', 'office', 'manager'])) return;
@@ -812,6 +1222,12 @@ async function tripCloseBlockers(tripId) {
   ex.forEach(e => blockers.push('استثناء مزامنة غير محسوم: ' + e.reason));
   const incompletePhotos = await DB.all("SELECT e.id FROM evasion_requests e WHERE e.trip_id=? AND e.status='pending' AND (e.photo_name='' OR e.photo_name IS NULL)", [tripId]);
   if (incompletePhotos.length) blockers.push('طلبات تهرب بصور غير مكتملة المزامنة: ' + incompletePhotos.length);
+  // الإغلاق النهائي محظور دون تأكيد استلام المخزن لكل طرد عائد (مرتجع/مؤجل/جزئي/بديل طرد مقابل طرد/تهرب/لاغي).
+  const orders = await tripOrders(tripId);
+  const missing = orders.filter(o => !C.isParcelAccounted(o)).map(o => o.code || o.id);
+  if (missing.length) blockers.push('طرود عائدة بلا تأكيد استلام مخزن: ' + missing.join(', '));
+  const pending = C.pendingEvasionCodes(orders);
+  if (pending.length) blockers.push('طلبات تهرب بانتظار قرار المتابعة: ' + pending.join(', '));
   return blockers;
 }
 
@@ -830,4 +1246,4 @@ async function handler(req, res) {
 }
 const server = http.createServer(handler);
 if (require.main === module) server.listen(PORT, () => console.log('Shipping system: http://localhost:' + PORT + ' DB: ' + (DB.isPg ? 'Postgres/Neon' : DB.DB_PATH)));
-module.exports = { server, handler };
+module.exports = { server, handler, cairoDayBounds, validateEgyptianPhone, dailyDashboard, validateImportRows };

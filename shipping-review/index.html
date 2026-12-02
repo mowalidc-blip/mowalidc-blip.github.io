@@ -7,121 +7,341 @@
 <link rel="stylesheet" href="assets/styles.css">
 </head>
 <body>
+<div id="globalProgress" class="global-progress" aria-hidden="true"><span></span></div>
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
 <section id="loginView" class="login-wrap">
-  <form id="loginForm" class="card login-card">
-    <h1>سيستم شركة شحن</h1>
-    <p class="muted">سجل الدخول باسم المستخدم أو رقم الهاتف وكلمة المرور.</p>
-    <label>اسم المستخدم / الهاتف <input name="username" required autocomplete="username"></label>
-    <label>كلمة المرور <input name="password" type="password" required autocomplete="current-password"></label>
-    <button class="primary">دخول</button>
-    <p class="muted small">حسابات تجريبية موثقة في README (manager / office / followup / courier).</p>
+  <form id="loginForm" class="card login-card" novalidate>
+    <h1>تسجيل الدخول</h1>
+    <p class="muted">ادخل باسم المستخدم أو رقم الهاتف وكلمة المرور للوصول إلى شاشة عملك.</p>
+    <div id="loginError" class="form-error" role="alert" hidden></div>
+    <label>اسم المستخدم أو الهاتف
+      <input name="username" required autocomplete="username" placeholder="اسم المستخدم أو رقم الهاتف">
+    </label>
+    <label>كلمة المرور
+      <span class="password-field">
+        <input name="password" type="password" required autocomplete="current-password" placeholder="كلمة المرور">
+        <button type="button" class="password-toggle" data-toggle-password aria-label="إظهار كلمة المرور">إظهار</button>
+      </span>
+    </label>
+    <button id="loginSubmit" class="primary login-submit" type="submit">دخول</button>
   </form>
 </section>
 
 <div id="appView" hidden>
-<header class="topbar">
-  <div>
-    <h1>سيستم شركة شحن</h1>
-    <p id="userLine"></p>
-  </div>
-  <nav class="tabs">
-    <button id="tabOffice" class="tab" type="button">المكتب</button>
-    <button id="tabFollowup" class="tab" type="button">المتابعة</button>
-    <button id="tabCourier" class="tab" type="button">المندوب</button>
-    <button id="syncNow" type="button" class="primary">مزامنة الآن</button>
-    <button id="logoutBtn" type="button">خروج</button>
-  </nav>
-</header>
-<p class="sync-line"><span id="syncBadge" class="sync-badge">—</span></p>
+  <header class="topbar">
+    <div class="brand">
+      <h1>سيستم شركة شحن</h1>
+      <p id="userLine"></p>
+    </div>
+    <div class="top-actions">
+      <span id="syncBadge" class="sync-badge">—</span>
+      <button id="syncNow" type="button" class="primary">مزامنة الآن</button>
+      <button id="logoutBtn" type="button">خروج</button>
+    </div>
+  </header>
 
-<main>
-<section id="officeView">
-  <div id="summaryChips" class="chips"></div>
-  <div class="grid two">
-    <section class="card">
-      <h2>بيانات أساسية</h2>
-      <form id="senderForm" class="inline-form"><input name="name" required placeholder="اسم الراسل"><input name="phone" placeholder="تليفون"><button>إضافة راسل</button></form>
-      <form id="areaForm" class="inline-form"><input name="name" required placeholder="المنطقة/المحافظة"><input name="courier_fee_base" required inputmode="decimal" placeholder="أجرة مندوب"><input name="company_profit_base" required inputmode="decimal" placeholder="ربح شركة"><button>إضافة منطقة</button></form>
-      <div class="lists"><div><h3>الرواسل</h3><ul id="sendersList"></ul></div><div><h3>المناديب</h3><ul id="couriersList"></ul></div><div><h3>المناطق</h3><ul id="areasList"></ul></div></div>
+  <nav id="mainTabs" class="main-tabs" aria-label="التنقل الرئيسي"></nav>
+
+  <div class="page-head">
+    <button id="backBtn" type="button" class="back-btn">رجوع</button>
+    <div>
+      <p id="breadcrumb" class="breadcrumb"></p>
+      <h2 id="screenTitle"></h2>
+      <p id="screenHelp" class="muted"></p>
+    </div>
+  </div>
+
+  <main>
+    <section id="dashboardView" class="view">
+      <div id="dashMetrics" class="metrics-grid"></div>
+      <section class="card">
+        <h3>مهام سريعة</h3>
+        <p class="muted">اختر المهمة وستصل مباشرة إلى الشاشة المطلوبة.</p>
+        <div id="quickActions" class="quick-grid"></div>
+      </section>
+      <div class="grid two">
+        <section class="card">
+          <h3>يحتاج متابعة الآن</h3>
+          <div id="dashAttention"></div>
+        </section>
+        <section class="card">
+          <h3>آخر الحركات</h3>
+          <div id="recentActivity"></div>
+        </section>
+      </div>
     </section>
-    <section class="card">
-      <h2>أوردر جديد</h2>
-      <form id="orderForm" class="form">
-        <label>الكود <input name="code" placeholder="اتركه للتوليد"></label>
-        <label>الراسل <select name="merchant_id" required></select></label>
-        <label>العميل <input name="customer_name" required></label>
-        <label>التليفون <input name="phone"></label>
-        <label>العنوان <input name="address"></label>
-        <label>المنطقة <select name="area_id" required></select></label>
-        <label>COD <input name="cod_amount" required inputmode="decimal"></label>
-        <label>معامل المندوب <select name="multiplier"><option>1</option><option>1.5</option><option>2</option><option>3</option></select></label>
-        <label>زيادة المعامل على <select name="extra_bearer"><option value="sender">الراسل</option><option value="company">الشركة</option></select></label>
-        <label class="check"><input name="is_exchange" type="checkbox"> طرد مقابل طرد</label>
-        <button class="primary">حفظ</button>
-      </form>
+
+    <section id="entryView" class="view" hidden>
+      <div class="grid two">
+        <section class="card">
+          <h3>شحنة جديدة</h3>
+          <form id="orderForm" class="form" novalidate>
+            <label>كود الشحنة
+              <input name="code" placeholder="اتركه فارغًا للتوليد التلقائي">
+              <small class="hint">الكود يميز الشحنة في البحث والتقارير.</small>
+            </label>
+            <label>الراسل
+              <select name="merchant_id" required></select>
+            </label>
+            <label>اسم العميل
+              <input name="customer_name" required placeholder="اسم المستلم">
+            </label>
+            <label>هاتف العميل
+              <input name="phone" data-phone required inputmode="tel" autocomplete="tel" placeholder="01xxxxxxxxx">
+              <small class="field-msg" data-phone-msg></small>
+            </label>
+            <label class="wide">العنوان
+              <input name="address" placeholder="الشارع والعلامة المميزة">
+            </label>
+            <label>المنطقة
+              <select name="area_id" required></select>
+            </label>
+            <label>قيمة التحصيل من العميل
+              <span class="inline-input">
+                <input name="cod_amount" inputmode="decimal" placeholder="تُملأ من سعر المنطقة الافتراضي">
+                <button type="button" id="resetDeliveryFee">سعر المنطقة</button>
+              </span>
+              <small class="hint">تُملأ تلقائيًا من السعر الافتراضي للمنطقة ويمكن تعديلها يدويًا عند الحاجة.</small>
+            </label>
+            <label>معامل أجرة المندوب
+              <select name="multiplier"><option value="1">مرة واحدة</option><option value="1.5">مرة ونصف</option><option value="2">مرتين</option><option value="3">ثلاث مرات</option></select>
+            </label>
+            <label>زيادة المعامل على
+              <select name="extra_bearer"><option value="sender">الراسل</option><option value="company">الشركة</option></select>
+            </label>
+            <label class="check wide"><input name="is_exchange" type="checkbox"> طرد مقابل طرد</label>
+            <div id="orderFeePreview" class="fee-preview wide"></div>
+            <button class="primary wide" type="submit">حفظ الشحنة</button>
+          </form>
+        </section>
+
+        <section class="card">
+          <h3>بيانات أساسية</h3>
+          <form id="senderForm" class="form compact" novalidate>
+            <label>اسم الراسل <input name="name" required placeholder="اسم الراسل أو المتجر"></label>
+            <label>هاتف الراسل <input name="phone" data-phone inputmode="tel" placeholder="01xxxxxxxxx"><small class="field-msg" data-phone-msg></small></label>
+            <button type="submit">إضافة راسل</button>
+          </form>
+          <form id="areaForm" class="form compact" novalidate>
+            <label>المنطقة أو المحافظة <input name="name" required placeholder="اسم المنطقة"></label>
+            <label>أجرة المندوب الأساسية <input name="courier_fee_base" required inputmode="decimal" placeholder="مثال: 40"></label>
+            <label>ربح الشركة الأساسي <input name="company_profit_base" required inputmode="decimal" placeholder="مثال: 25"></label>
+            <label>السعر الافتراضي للشحنة <input name="default_cod_amount" inputmode="decimal" placeholder="مثال: 300"></label>
+            <button type="submit">إضافة منطقة</button>
+          </form>
+          <div class="lists">
+            <div><h4>الرواسل</h4><ul id="sendersList"></ul></div>
+            <div><h4>المناديب</h4><ul id="couriersList"></ul></div>
+            <div><h4>المناطق وأسعار التوصيل</h4><ul id="areasList"></ul></div>
+          </div>
+        </section>
+      </div>
+
+      <section class="card">
+        <h3>استيراد شيت شحنات</h3>
+        <p class="muted">اختر ملف CSV أو XLSX، راجع مطابقة الأعمدة وأول الصفوف وتقرير الأخطاء، ثم اعتمد الاستيراد. لن يُحفظ أي صف قبل الاعتماد.</p>
+        <div class="inline-form">
+          <input id="importFile" type="file" accept=".csv,.xlsx">
+          <select id="importTemplate"><option value="">مطابقة تلقائية</option></select>
+          <input id="importTemplateName" placeholder="حفظ المطابقة كقالب باسم">
+          <button id="runImport" type="button" class="primary" disabled>اعتماد الاستيراد</button>
+        </div>
+        <div id="importMapping" class="mapping"></div>
+        <div id="importPreview" class="report"></div>
+        <div id="importErrors" class="report"></div>
+        <p id="importMsg" class="muted"></p>
+      </section>
     </section>
-  </div>
 
-  <section class="card">
-    <h2>استيراد CSV / XLSX</h2>
-    <p class="muted">CSV بأعمدة code,customer_name,phone,address,merchant_name,area_name,cod_amount,is_exchange. وXLSX بمطابقة أعمدة تلقائية أو قالب محفوظ باسم الراسل، مع تنظيف الهواتف ومنع التكرار في السيرفر.</p>
-    <div class="inline-form"><input id="importFile" type="file" accept=".csv,.xlsx"><select id="importTemplate"><option value="">مطابقة تلقائية</option></select><input id="importTemplateName" placeholder="حفظ كقالب باسم"><button id="runImport" type="button" class="primary">تنفيذ الاستيراد</button><span id="importMsg" class="muted"></span></div>
-  </section>
+    <section id="ordersView" class="view" hidden>
+      <section class="card">
+        <h3>الشحنات</h3>
+        <div class="filters">
+          <input id="orderSearch" type="search" placeholder="ابحث بالكود أو العميل أو الهاتف أو الراسل">
+          <select id="statusFilter">
+            <option value="">كل الحالات</option>
+            <option value="new">جديد</option>
+            <option value="withCourier">مع المندوب</option>
+            <option value="delivered">تم التسليم</option>
+            <option value="partial">تسليم جزئي</option>
+            <option value="postponed">مؤجل</option>
+            <option value="returned">مرتجع</option>
+            <option value="evasion">تهرب عميل</option>
+            <option value="cancelled">لاغي</option>
+          </select>
+          <select id="senderFilter"><option value="">كل الرواسل</option></select>
+          <select id="areaFilter"><option value="">كل المناطق</option></select>
+          <label class="check"><input id="warehousePendingFilter" type="checkbox"> بانتظار استلام المخزن فقط</label>
+          <button id="clearOrderFilters" type="button">مسح الفلاتر</button>
+          <span id="ordersCount" class="muted"></span>
+        </div>
+        <div class="inline-form">
+          <select id="bulkCourier"></select>
+          <button id="assignBulk" type="button" class="primary">إنشاء رحلة وإسناد المحدد</button>
+          <span id="selectedCount" class="muted"></span>
+        </div>
+        <div class="table-wrap"><table id="ordersTable" class="responsive-table"></table></div>
+        <div id="ordersPager" class="pager"></div>
+      </section>
 
-  <section class="card">
-    <h2>الأوردرات والرحلات</h2>
-    <div class="inline-form searchbar"><input id="orderSearch" type="search" placeholder="بحث: كود، عميل، تليفون..."><select id="statusFilter"><option value="">كل الحالات</option><option value="new">جديد</option><option value="withCourier">مع المندوب</option><option value="delivered">تم التسليم</option><option value="partial">تسليم جزئي</option><option value="postponed">مؤجل</option><option value="returned">مرتجع</option><option value="evasion">تهرب</option><option value="cancelled">لاغي</option></select><span id="ordersCount" class="muted"></span></div>
-    <div class="inline-form"><select id="bulkCourier"></select><button id="assignBulk" type="button">إنشاء رحلة وإسناد المحدد</button><select id="tripSelect"></select><button id="showClosing" type="button">معاينة التقفيلة</button><button id="cancelClose" type="button">إلغاء طلب التقفيلة</button></div>
-    <div class="inline-form"><label>الكاش المستلم فعليًا <input id="cashReceived" inputmode="decimal" placeholder="المبلغ المستلم من المندوب"></label><button id="closeTrip" type="button" class="primary">إغلاق نهائي</button><button id="printTrip" type="button">طباعة إيصال التقفيلة</button></div>
-    <div id="tripReport" class="report"></div>
-    <div class="table-wrap"><table id="ordersTable"></table></div>
-  </section>
+      <section class="card">
+        <h3>تقفيلة رحلة</h3>
+        <div class="inline-form">
+          <select id="tripSelect"></select>
+          <button id="showClosing" type="button">معاينة التقفيلة</button>
+          <button id="cancelClose" type="button">إلغاء طلب التقفيلة</button>
+          <button id="printTrip" type="button">طباعة إيصال التقفيلة</button>
+        </div>
+        <div class="inline-form">
+          <label>الكاش المستلم فعليًا من المندوب
+            <input id="cashReceived" inputmode="decimal" placeholder="المبلغ المستلم">
+          </label>
+          <button id="closeTrip" type="button" class="primary">إغلاق نهائي</button>
+        </div>
+        <div id="tripReport" class="report"></div>
+      </section>
 
-  <section class="card">
-    <h2>كشف حساب راسل</h2>
-    <div class="inline-form"><select id="statementSender"></select><button id="showStatement" type="button">عرض</button><button id="closeStatementCarry" type="button">إغلاق وترحيل</button><button id="closeStatementCollect" type="button">إغلاق وتحصيل السالب</button><button id="printStatement" type="button">طباعة</button></div>
-    <div id="statementBox" class="report"></div>
-  </section>
+      <section class="card">
+        <h3>استثناءات المزامنة</h3>
+        <div id="syncExceptions"></div>
+      </section>
 
-  <section class="card" id="settingsCard">
-    <h2>الإعدادات (مدير)</h2>
-    <form id="settingsForm" class="form">
-      <label>عمولة التهرب <select name="evasion_fee_mode"><option value="full">كاملة</option><option value="half">نصف</option></select></label>
-      <label>المرتجع العادي <select name="return_charge"><option value="free">مجاني</option><option value="charged">بشحن على الراسل</option></select></label>
-      <label>المؤجل <select name="postponed_policy"><option value="warehouse">يعود للمخزن ويعاد إسناده</option><option value="stay">يبقى مع المندوب</option></select></label>
-      <label>عجز الكاش <select name="cash_shortage_policy"><option value="record">تسجيل قيد عجز</option><option value="reject">رفض الإغلاق</option></select></label>
-      <button class="primary">حفظ الإعدادات</button>
-    </form>
-    <p><button id="downloadBackup" type="button">تنزيل نسخة احتياطية شاملة (JSON مضغوط)</button> <span class="muted">بيانات الشركة كلها في ملف واحد، دون كلمات مرور أو جلسات.</span></p>
-  </section>
+      <section class="card">
+        <h3>سجل الحركات</h3>
+        <div class="filters">
+          <input id="auditSearch" type="search" placeholder="ابحث باسم المستخدم أو السبب">
+          <select id="auditActionFilter"><option value="">كل الحركات</option></select>
+          <span id="auditCount" class="muted"></span>
+        </div>
+        <div id="auditBox"></div>
+        <div id="auditPager" class="pager"></div>
+      </section>
+    </section>
 
-  <section class="card" id="usersCard" hidden>
-    <h2>إدارة المستخدمين (مدير)</h2>
-    <form id="userForm" class="inline-form"><input name="name" required placeholder="الاسم"><input name="username" required placeholder="اسم المستخدم"><input name="phone" placeholder="الهاتف"><select name="role"><option value="courier">مندوب</option><option value="office">محاسب/أمين مخزن</option><option value="followup">متابعة</option><option value="manager">مدير</option></select><input name="password" type="password" required placeholder="كلمة مرور 8+"><button>إضافة مستخدم</button></form>
-    <div id="usersList" class="report"></div>
-  </section>
-  <section class="card"><h2>استثناءات المزامنة</h2><div id="syncExceptions" class="report"></div></section>
-  <section class="card"><h2>سجل الحركات</h2><div id="auditBox" class="report"></div></section>
-</section>
+    <section id="sendersView" class="view" hidden>
+      <section class="card">
+        <h3>كشف حساب راسل</h3>
+        <div class="inline-form">
+          <select id="statementSender"></select>
+          <button id="showStatement" type="button" class="primary">عرض الكشف</button>
+          <button id="closeStatementCarry" type="button">إغلاق وترحيل الرصيد</button>
+          <button id="closeStatementCollect" type="button">إغلاق وتحصيل الرصيد السالب</button>
+          <button id="printStatement" type="button">طباعة الكشف</button>
+        </div>
+        <div id="statementBox" class="report"></div>
+      </section>
+    </section>
 
-<section id="followupView" hidden>
-  <section class="card"><h2>طلبات التهرب المعلقة</h2><div id="followupList"></div></section>
-</section>
+    <section id="warehouseView" class="view" hidden>
+      <section class="card">
+        <h3>الفرز واستلام الطرود</h3>
+        <p class="muted">هذه الشاشة لاستلام المرتجعات والمؤجلات وباقي التسليم الجزئي والبدائل فقط، دون أسعار أو كشوف حساب.</p>
+        <div class="filters">
+          <input id="warehouseSearch" type="search" placeholder="ابحث بالكود أو العميل أو الهاتف أو الراسل">
+          <span id="warehouseCount" class="muted"></span>
+        </div>
+        <div id="warehouseChips" class="chips"></div>
+        <div id="warehouseList"></div>
+      </section>
+    </section>
 
-<section id="courierView" hidden>
-  <div class="phone">
-    <h2>رحلتي</h2>
-    <div class="inline-form"><select id="courierFilter"><option value="remaining">المتبقي</option><option value="all">الكل</option><option value="done">المنجز</option></select></div>
-    <div class="progress"><div id="courierProgress" class="progress-bar"></div></div>
-    <p id="courierProgressText" class="muted"></p>
-    <div id="courierSummary" class="report"></div>
-    <div id="courierOrders"></div>
-    <button id="requestClose" type="button" class="primary">إنهاء الرحلة وطلب التقفيلة</button>
-  </div>
-</section>
-</main>
+    <section id="followupView" class="view" hidden>
+      <section class="card">
+        <h3>متابعة العملاء والتهرب</h3>
+        <div id="followupTabs" class="subtabs"></div>
+        <div class="filters">
+          <input id="followupSearch" type="search" placeholder="ابحث بالكود أو العميل أو الهاتف">
+          <span id="followupCount" class="muted"></span>
+        </div>
+        <div id="followupList"></div>
+      </section>
+    </section>
+
+    <section id="courierView" class="view" hidden>
+      <div class="phone">
+        <h3>رحلتي</h3>
+        <div id="courierSummary" class="report"></div>
+        <div class="progress"><div id="courierProgress" class="progress-bar"></div></div>
+        <p id="courierProgressText" class="muted"></p>
+        <div class="inline-form">
+          <select id="courierFilter">
+            <option value="remaining">المتبقي</option>
+            <option value="all">الكل</option>
+            <option value="done">المنجز</option>
+          </select>
+        </div>
+        <div id="courierOrders"></div>
+        <button id="requestClose" type="button" class="primary big full">إنهاء الرحلة وطلب التقفيلة</button>
+      </div>
+    </section>
+
+    <section id="settingsView" class="view" hidden>
+      <section class="card" id="settingsCard">
+        <h3>إعدادات التشغيل</h3>
+        <form id="settingsForm" class="form" novalidate>
+          <label>عمولة التهرب المعتمد
+            <select name="evasion_fee_mode"><option value="full">كاملة</option><option value="half">نصف العمولة</option></select>
+          </label>
+          <label>المرتجع العادي
+            <select name="return_charge"><option value="free">مجاني</option><option value="charged">بشحن على الراسل</option></select>
+          </label>
+          <label>الشحنة المؤجلة
+            <select name="postponed_policy"><option value="warehouse">تعود للمخزن ويعاد إسنادها</option><option value="stay">تبقى مع المندوب</option></select>
+          </label>
+          <label>عجز الكاش عند التقفيلة
+            <select name="cash_shortage_policy"><option value="record">تسجيل قيد عجز</option><option value="reject">رفض الإغلاق</option></select>
+          </label>
+          <button class="primary" type="submit">حفظ الإعدادات</button>
+        </form>
+        <p><button id="downloadBackup" type="button">تنزيل نسخة احتياطية شاملة</button> <span class="muted">بيانات الشركة كلها في ملف واحد، دون كلمات مرور أو جلسات.</span></p>
+      </section>
+
+      <section class="card" id="usersCard">
+        <h3>المستخدمون</h3>
+        <form id="userForm" class="form" novalidate>
+          <label>الاسم <input name="name" required placeholder="اسم المستخدم"></label>
+          <label>اسم الدخول <input name="username" required placeholder="اسم دخول فريد"></label>
+          <label>الهاتف <input name="phone" data-phone inputmode="tel" placeholder="01xxxxxxxxx"><small class="field-msg" data-phone-msg></small></label>
+          <label>الدور
+            <select name="role">
+              <option value="courier">مندوب</option>
+              <option value="office">محاسب مكتب</option>
+              <option value="warehouse">أمين مخزن</option>
+              <option value="followup">متابعة</option>
+              <option value="manager">مدير</option>
+            </select>
+          </label>
+          <label>كلمة المرور <input name="password" type="password" required minlength="8" placeholder="8 أحرف على الأقل"></label>
+          <button type="submit">إضافة مستخدم</button>
+        </form>
+        <div class="filters">
+          <input id="userSearch" type="search" placeholder="ابحث بالاسم أو اسم الدخول أو الهاتف">
+          <span id="usersCount" class="muted"></span>
+        </div>
+        <div class="table-wrap"><table id="usersTable" class="responsive-table"></table></div>
+      </section>
+    </section>
+  </main>
+</div>
+
+<div id="modalRoot"></div>
+
+<div id="reauthOverlay" class="modal-overlay" hidden>
+  <form id="reauthForm" class="modal-card" novalidate>
+    <h2>انتهت الجلسة</h2>
+    <p class="muted">سجل الدخول مرة أخرى لاستئناف العمل. الحركات المحفوظة على الجهاز لن تُحذف وستُزامن بعد الدخول.</p>
+    <p id="reauthPending" class="warn"></p>
+    <div id="reauthError" class="form-error" role="alert" hidden></div>
+    <label>اسم المستخدم أو الهاتف <input name="username" required autocomplete="username"></label>
+    <label>كلمة المرور
+      <span class="password-field">
+        <input name="password" type="password" required autocomplete="current-password">
+        <button type="button" class="password-toggle" data-toggle-password aria-label="إظهار كلمة المرور">إظهار</button>
+      </span>
+    </label>
+    <button id="reauthSubmit" class="primary login-submit" type="submit">دخول واستئناف المزامنة</button>
+  </form>
 </div>
 
 <div id="printArea" class="print-area" aria-hidden="true"></div>
