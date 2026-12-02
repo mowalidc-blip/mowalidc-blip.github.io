@@ -9,8 +9,29 @@
     postponed: 'مؤجل',
     cancelled: 'لاغي',
     returned: 'مرتجع',
-    evasion: 'تهرب عميل'
+    evasion: 'تهرب عميل',
+    lost: 'مفقود',
+    damaged: 'تالف'
   };
+
+  /* أسباب التأجيل/المرتجع المنظمة: اختيار واحد بلمسة، و«أخرى» بملاحظة إلزامية. */
+  var STATUS_REASONS = {
+    no_answer: 'لا يرد',
+    phone_off: 'هاتف مغلق',
+    customer_postpone: 'تأجيل بطلب العميل',
+    refused: 'رفض استلام',
+    unclear_address: 'عنوان غير واضح',
+    other: 'أخرى'
+  };
+  function statusReasonLabel(code) { return STATUS_REASONS[code] || ''; }
+  function validateStatusReason(status, reasonCode, reasonNote) {
+    if (status !== 'postponed' && status !== 'returned') return { ok: true, code: String(reasonCode || ''), note: String(reasonNote || '').trim() };
+    var code = String(reasonCode || '').trim();
+    var note = String(reasonNote || '').trim();
+    if (!STATUS_REASONS[code]) return { ok: false, error: 'اختر سبب التأجيل/المرتجع: لا يرد، هاتف مغلق، تأجيل بطلب العميل، رفض استلام، عنوان غير واضح، أو أخرى.' };
+    if (code === 'other' && !note) return { ok: false, error: 'سبب «أخرى» يحتاج ملاحظة توضيحية.' };
+    return { ok: true, code: code, note: note };
+  }
 
   function num(value) {
     if (value === null || value === undefined || value === '') return 0;
@@ -77,6 +98,8 @@
     var actualCollected = 0;
     var courierDue = 0;      // عمولة مستحقة للمندوب الآن
     var courierPending = 0;  // عمولة معلّقة (تهرب غير معتمد)
+    var courierDeduction = 0; // خصم مفقود/تالف على المندوب
+    var compensation = 0;     // تعويض مستحق للراسل في المفقود/التالف
     var officeCharged = 0;   // خدمة مكتب محمّلة على الراسل
     var companyEarned = 0;
 
@@ -109,9 +132,28 @@
       } else {
         courierPending = courierFee;
       }
+    } else if (status === 'lost' || status === 'damaged') {
+      /* مفقود/تالف رسمي: لا تحصيل ولا خدمة مكتب. الشركة تتحمل = تعويض للراسل
+         على حساب ربح الشركة؛ المندوب يتحمل = تعويض يُخصم من صافي خدمته؛
+         تلف المصدر = مرتجع تالف بلا تعويض. المعادلة تبقى مقفولة بصافي المندوب. */
+      actualCollected = 0;
+      officeCharged = 0;
+      var bearerIncident = order.incident_bearer || order.incidentBearer || '';
+      compensation = bearerIncident === 'source' ? 0 : round2(num(order.incident_amount));
+      if (bearerIncident === 'courier') {
+        courierDeduction = compensation;
+        companyEarned = 0;
+      } else if (bearerIncident === 'company') {
+        companyEarned = round2(-compensation);
+      } else {
+        compensation = 0;
+        companyEarned = 0;
+      }
     }
 
-    var merchantNet = round2(actualCollected - officeCharged);
+    var merchantNet = (status === 'lost' || status === 'damaged')
+      ? compensation
+      : round2(actualCollected - officeCharged);
 
     return {
       cod_amount: cod,
@@ -127,12 +169,18 @@
       company_earned: round2(companyEarned),
       courier_due: round2(courierDue),
       courier_pending: round2(courierPending),
+      courier_deduction: round2(courierDeduction),
+      courier_net_due: round2(courierDue - courierDeduction),
+      compensation: round2(compensation),
       merchant_net: merchantNet,
       warning: warning
     };
   }
 
   function isParcelAccounted(order) {
+    /* المفقود/التالف المسجل رسميًا بمتحمل تكلفة لا يحبس التقفيلة: المفقود لا طرد له،
+       والتالف استُلم كمرتجع تالف أو سُجلت حالته بمحضر الحادثة. */
+    if ((order.status === 'lost' || order.status === 'damaged') && (order.incident_type || order.incidentType)) return true;
     if (order.status === 'delivered') {
       if (order.is_exchange) return !!order.exchange_received;
       return true;
@@ -333,6 +381,7 @@
     opts = opts || {};
     var openingCourierBalance = round2(num(opts.openingCourierBalance));
     var cashCollected = 0, courierDue = 0, courierPending = 0, companyEarned = 0;
+    var deliveryCommissions = 0, evasionCommissions = 0, courierDeductions = 0, compensationTotal = 0;
     var parcelsMissing = [];
     var pendingEvasions = pendingEvasionCodes(orders);
     var bySender = {};
@@ -342,6 +391,10 @@
       cashCollected += m.actual_collected_amount;
       courierDue += m.courier_due;
       courierPending += m.courier_pending;
+      courierDeductions += m.courier_deduction || 0;
+      compensationTotal += m.compensation || 0;
+      if (o.status === 'delivered' || o.status === 'partial') deliveryCommissions += m.courier_due;
+      if (o.status === 'evasion' && o.evasionApproved) evasionCommissions += m.courier_due;
       companyEarned += m.company_earned;
       if (!isParcelAccounted(o)) parcelsMissing.push(o.code || o.id || '');
       var key = o.senderId || o.senderName || 'غير محدد';
@@ -353,11 +406,17 @@
       bySender[key].merchantNet = round2(bySender[key].merchantNet + m.merchant_net);
     });
 
-    var remitBeforeBalance = round2(cashCollected - courierDue);
+    var courierNetDue = round2(courierDue - courierDeductions);
+    var remitBeforeBalance = round2(cashCollected - courierNetDue);
     return {
       totalOrders: orders.length,
       cashCollected: round2(cashCollected),
-      courierDue: round2(courierDue),
+      courierDue: round2(courierNetDue),
+      courierGrossDue: round2(courierDue),
+      deliveryCommissions: round2(deliveryCommissions),
+      evasionCommissions: round2(evasionCommissions),
+      courierDeductions: round2(courierDeductions),
+      compensationTotal: round2(compensationTotal),
       courierPending: round2(courierPending),
       courierRemitBeforeBalance: remitBeforeBalance,
       openingCourierBalance: openingCourierBalance,
@@ -399,7 +458,14 @@
         office_service_fee: m.office_charged,
         multiplier: m.multiplier,
         extra_bearer: m.extra_bearer === 'company' ? 'الشركة' : 'الراسل',
-        merchant_net: m.merchant_net
+        merchant_net: m.merchant_net,
+        status_reason_code: o.status_reason_code || '',
+        status_reason_label: statusReasonLabel(o.status_reason_code),
+        status_reason_note: o.status_reason_note || '',
+        notes: o.notes || '',
+        incident_type: o.incident_type || '',
+        incident_bearer: o.incident_bearer || '',
+        compensation: m.compensation || 0
       };
     });
   }
@@ -464,7 +530,8 @@
   }
 
   var api = {
-    STATUSES: STATUSES, ROLES: ROLES, num: num, round2: round2, normalizePhone: normalizePhone,
+    STATUSES: STATUSES, STATUS_REASONS: STATUS_REASONS, statusReasonLabel: statusReasonLabel, validateStatusReason: validateStatusReason,
+    ROLES: ROLES, num: num, round2: round2, normalizePhone: normalizePhone,
     shouldIgnoreScan: shouldIgnoreScan, freezeFromArea: freezeFromArea,
     computeOrderMoney: computeOrderMoney, isParcelAccounted: isParcelAccounted, warehouseParcels: warehouseParcels,
     tripClosing: tripClosing, markTripEditedAfterClose: markTripEditedAfterClose, tripEditBadge: tripEditBadge,

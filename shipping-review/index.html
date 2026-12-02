@@ -112,6 +112,13 @@
             <label>زيادة المعامل على
               <select name="extra_bearer"><option value="sender">الراسل</option><option value="company">الشركة</option></select>
             </label>
+            <label class="wide">ملاحظات
+              <input name="notes" placeholder="ملاحظات تظهر للمندوب والمتابعة وكشف الراسل">
+            </label>
+            <label class="wide">صورة الأوردر (اختياري)
+              <input name="order_photo" type="file" accept="image/*">
+              <small class="hint">صورة ورقة الأوردر تُحفظ مع الشحنة وتُرفع عند عودة الاتصال.</small>
+            </label>
             <label class="check wide"><input name="is_exchange" type="checkbox"> طرد مقابل طرد</label>
             <div id="orderFeePreview" class="fee-preview wide"></div>
             <button class="primary wide" type="submit">حفظ الشحنة</button>
@@ -171,6 +178,8 @@
             <option value="returned">مرتجع</option>
             <option value="evasion">تهرب عميل</option>
             <option value="cancelled">لاغي</option>
+            <option value="lost">مفقود</option>
+            <option value="damaged">تالف</option>
           </select>
           <select id="senderFilter"><option value="">كل الرواسل</option></select>
           <select id="areaFilter"><option value="">كل المناطق</option></select>
@@ -283,6 +292,17 @@
           <p id="scanResult" class="scan-result" aria-live="polite"></p>
         </div>
         <div id="warehouseAlerts"></div>
+        <h4>محضر استلام دفعة تاجر</h4>
+        <p class="muted">اختر الراسل واكتب العدد المعلن، ثم امسح أكواد الدفعة؛ العدّاد الحي يقارن الممسوح بالمعلن قبل إصدار المحضر.</p>
+        <div class="filters">
+          <select id="receiptSender" aria-label="راسل محضر الاستلام"></select>
+          <input id="receiptDeclared" type="number" min="0" inputmode="numeric" placeholder="العدد المعلن من الراسل" aria-label="العدد المعلن">
+        </div>
+        <label for="receiptCodes">أكواد الدفعة (سطر لكل كود أو امسح تباعًا)</label>
+        <textarea id="receiptCodes" rows="4" placeholder="امسح الكود ثم Enter، أو الصق الأكواد"></textarea>
+        <p id="receiptCounter" class="scan-result" aria-live="polite">الممسوح: 0 — المعلن: 0</p>
+        <div class="card-actions"><button type="button" id="receiptBtn" class="primary big">إصدار محضر الاستلام</button></div>
+        <div id="receiptResult"></div>
         <div class="filters">
           <input id="warehouseSearch" type="search" placeholder="ابحث بالكود أو العميل أو الهاتف أو الراسل">
           <span id="warehouseCount" class="muted"></span>
