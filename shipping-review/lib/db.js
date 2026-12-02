@@ -35,7 +35,7 @@ const TABLES = [
   ['login_attempts', `ip TEXT PRIMARY KEY, failures INTEGER DEFAULT 0, window_started_at TEXT DEFAULT '', blocked_until TEXT DEFAULT '', updated_at TEXT DEFAULT CURRENT_TIMESTAMP`],
   ['merchants', `id PK, name TEXT NOT NULL, phone TEXT DEFAULT '', opening_balance REAL DEFAULT 0, created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
   ['areas', `id PK, name TEXT NOT NULL, courier_fee_base REAL DEFAULT 0, company_profit_base REAL DEFAULT 0, default_cod_amount REAL DEFAULT 0`],
-  ['orders', `id PK, code TEXT UNIQUE NOT NULL, merchant_id INTEGER REFERENCES merchants(id), customer_name TEXT DEFAULT '', phone TEXT DEFAULT '', address TEXT DEFAULT '', area_id INTEGER REFERENCES areas(id), cod_amount REAL DEFAULT 0, actual_collected_amount REAL DEFAULT 0, status TEXT DEFAULT 'new', multiplier REAL DEFAULT 1, extra_bearer TEXT DEFAULT 'sender', is_exchange INTEGER DEFAULT 0, exchange_received INTEGER DEFAULT 0, warehouse_received INTEGER DEFAULT 0, postpone_count INTEGER DEFAULT 0, partial_desc TEXT DEFAULT '', partial_photo TEXT DEFAULT '', settled INTEGER DEFAULT 0, settled_in_trip_id INTEGER, statement_id INTEGER, custody_status TEXT DEFAULT 'awaiting_pickup', custody_since TEXT DEFAULT '', intake_batch_id INTEGER, received_at TEXT DEFAULT '', returned_at TEXT DEFAULT '', handover_id INTEGER, handed_to_sender_at TEXT DEFAULT '', external_ref TEXT DEFAULT '', version INTEGER DEFAULT 1, created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP`],
+  ['orders', `id PK, code TEXT UNIQUE NOT NULL, merchant_id INTEGER REFERENCES merchants(id), customer_name TEXT DEFAULT '', phone TEXT DEFAULT '', address TEXT DEFAULT '', area_id INTEGER REFERENCES areas(id), cod_amount REAL DEFAULT 0, actual_collected_amount REAL DEFAULT 0, status TEXT DEFAULT 'new', multiplier REAL DEFAULT 1, extra_bearer TEXT DEFAULT 'sender', frozen_courier_fee_base REAL, frozen_company_profit_base REAL, frozen_courier_fee REAL, frozen_office_service REAL, frozen_company_profit REAL, current_trip_id INTEGER, delivery_channel TEXT DEFAULT 'courier', is_exchange INTEGER DEFAULT 0, exchange_received INTEGER DEFAULT 0, warehouse_received INTEGER DEFAULT 0, postpone_count INTEGER DEFAULT 0, partial_desc TEXT DEFAULT '', partial_photo TEXT DEFAULT '', settled INTEGER DEFAULT 0, settled_in_trip_id INTEGER, statement_id INTEGER, custody_status TEXT DEFAULT 'awaiting_pickup', custody_since TEXT DEFAULT '', intake_batch_id INTEGER, received_at TEXT DEFAULT '', returned_at TEXT DEFAULT '', handover_id INTEGER, handed_to_sender_at TEXT DEFAULT '', external_ref TEXT DEFAULT '', version INTEGER DEFAULT 1, created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP`],
   ['intake_batches', `id PK, merchant_id INTEGER REFERENCES merchants(id), source_name TEXT DEFAULT '', expected_count INTEGER DEFAULT 0, created_by TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
   ['return_handovers', `id PK, merchant_id INTEGER NOT NULL REFERENCES merchants(id), order_count INTEGER DEFAULT 0, codes_json TEXT DEFAULT '[]', created_by TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
   ['cloud_events', `id PK, event_id TEXT UNIQUE, type TEXT DEFAULT '', external_ref TEXT DEFAULT '', courier_username TEXT DEFAULT '', payload_json TEXT DEFAULT '{}', created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
@@ -43,7 +43,8 @@ const TABLES = [
   ['trip_orders', `id PK, trip_id INTEGER NOT NULL REFERENCES trips(id), order_id INTEGER NOT NULL REFERENCES orders(id), attempt_no INTEGER DEFAULT 1, assigned_at TEXT DEFAULT CURRENT_TIMESTAMP, result_status TEXT DEFAULT '', closed_at TEXT DEFAULT '', UNIQUE(trip_id, order_id)`],
   ['evasion_requests', `id PK, order_id INTEGER NOT NULL REFERENCES orders(id), trip_id INTEGER, courier_user_id INTEGER, location_text TEXT DEFAULT '', lat REAL, lng REAL, gps INTEGER DEFAULT 0, photo_path TEXT DEFAULT '', photo_name TEXT DEFAULT '', status TEXT DEFAULT 'pending', reviewed_by TEXT DEFAULT '', reviewed_at TEXT DEFAULT '', reject_target TEXT DEFAULT 'postponed', created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
   ['courier_ledger', `id PK, courier_user_id INTEGER NOT NULL, trip_id INTEGER, amount REAL NOT NULL, reason TEXT DEFAULT '', order_code TEXT DEFAULT '', created_by TEXT DEFAULT '', settled_by_trip_id INTEGER, created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
-  ['merchant_statements', `id PK, merchant_id INTEGER NOT NULL, opening_balance REAL DEFAULT 0, period_net REAL DEFAULT 0, closing_balance REAL DEFAULT 0, next_opening_balance REAL DEFAULT 0, collection_from_sender REAL DEFAULT 0, closed_by TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
+  ['merchant_statements', `id PK, merchant_id INTEGER NOT NULL, opening_balance REAL DEFAULT 0, period_net REAL DEFAULT 0, closing_balance REAL DEFAULT 0, next_opening_balance REAL DEFAULT 0, collection_from_sender REAL DEFAULT 0, payout_to_sender REAL DEFAULT 0, closed_by TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
+  ['merchant_payouts', `id PK, merchant_id INTEGER NOT NULL REFERENCES merchants(id), amount REAL NOT NULL, statement_id INTEGER, method TEXT DEFAULT 'cash', note TEXT DEFAULT '', created_by TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
   ['audit_logs', `id PK, user_id INTEGER, user_name TEXT DEFAULT '', action TEXT NOT NULL, entity TEXT DEFAULT '', entity_id TEXT DEFAULT '', before_json TEXT DEFAULT '', after_json TEXT DEFAULT '', reason TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
   ['settings', `key TEXT PRIMARY KEY, value TEXT NOT NULL`],
   ['import_templates', `id PK, name TEXT NOT NULL, merchant_id INTEGER REFERENCES merchants(id), merchant_name TEXT DEFAULT '', mapping_json TEXT NOT NULL, created_by TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(name, merchant_name)`],
@@ -81,7 +82,9 @@ const INDEXES = [
   'CREATE INDEX IF NOT EXISTS idx_orders_custody_merchant ON orders(merchant_id, custody_status)',
   'CREATE INDEX IF NOT EXISTS idx_orders_intake_batch ON orders(intake_batch_id)',
   'CREATE INDEX IF NOT EXISTS idx_orders_customer ON orders(customer_name)',
-  'CREATE INDEX IF NOT EXISTS idx_orders_recent ON orders(created_at, id)'
+  'CREATE INDEX IF NOT EXISTS idx_orders_recent ON orders(created_at, id)',
+  'CREATE INDEX IF NOT EXISTS idx_orders_current_trip ON orders(current_trip_id)',
+  'CREATE INDEX IF NOT EXISTS idx_payouts_merchant ON merchant_payouts(merchant_id)'
 ];
 
 /* فهارس بحث نصي لحجم آلاف الشحنات يوميًا:
@@ -150,6 +153,36 @@ const ORDER_CUSTODY_COLUMNS = [
   ['handed_to_sender_at', "TEXT DEFAULT ''"],
   ['external_ref', "TEXT DEFAULT ''"]
 ];
+/* تجميد مالي: أسعار المنطقة تُنسخ على الشحنة لحظة إنشائها/تعديل منطقتها؛
+   تعديل أسعار منطقة لاحقًا لا يغيّر الشحنات القائمة ولا التقفيلات والكشوف السابقة. */
+const ORDER_FREEZE_COLUMNS = [
+  ['frozen_courier_fee_base', 'REAL'],
+  ['frozen_company_profit_base', 'REAL'],
+  ['frozen_courier_fee', 'REAL'],
+  ['frozen_office_service', 'REAL'],
+  ['frozen_company_profit', 'REAL'],
+  ['current_trip_id', 'INTEGER'],
+  ['delivery_channel', "TEXT DEFAULT 'courier'"]
+];
+/* تعبئة رجعية لمرة واحدة: القيم المجمدة من أسعار المنطقة الحالية (أقرب تقريب متاح للشحنات القديمة)،
+   وcurrent_trip_id من رابط الرحلة النشطة القائم. تعمل فقط على الصفوف غير المعبأة. */
+const FREEZE_BACKFILL_SQL = `UPDATE orders SET
+  frozen_courier_fee_base = COALESCE((SELECT courier_fee_base FROM areas WHERE areas.id = orders.area_id), 0),
+  frozen_company_profit_base = COALESCE((SELECT company_profit_base FROM areas WHERE areas.id = orders.area_id), 0)
+  WHERE frozen_courier_fee_base IS NULL`;
+const FREEZE_FINALS_BACKFILL_SQL = `UPDATE orders SET
+  frozen_courier_fee = ROUND(COALESCE(frozen_courier_fee_base,0) * COALESCE(multiplier,1), 2),
+  frozen_office_service = CASE WHEN extra_bearer='company'
+    THEN ROUND(COALESCE(frozen_courier_fee_base,0) + COALESCE(frozen_company_profit_base,0), 2)
+    ELSE ROUND(COALESCE(frozen_courier_fee_base,0) * COALESCE(multiplier,1) + COALESCE(frozen_company_profit_base,0), 2) END,
+  frozen_company_profit = CASE WHEN extra_bearer='company'
+    THEN ROUND(COALESCE(frozen_courier_fee_base,0) + COALESCE(frozen_company_profit_base,0) - COALESCE(frozen_courier_fee_base,0) * COALESCE(multiplier,1), 2)
+    ELSE ROUND(COALESCE(frozen_company_profit_base,0), 2) END
+  WHERE frozen_courier_fee IS NULL`;
+const CURRENT_TRIP_BACKFILL_SQL = `UPDATE orders SET current_trip_id = (
+  SELECT to2.trip_id FROM trip_orders to2 JOIN trips t ON t.id = to2.trip_id
+  WHERE to2.order_id = orders.id AND t.status IN ('active','awaiting_close') ORDER BY to2.id DESC LIMIT 1)
+  WHERE current_trip_id IS NULL`;
 /* استنتاج العهدة للشحنات القائمة قبل جولة الحجم من حالتها الحالية، حتى لا تظهر راكدة بلا مكان. */
 const CUSTODY_BACKFILL_SQL = `UPDATE orders SET custody_status = CASE
     WHEN status='postponed' AND warehouse_received=1 THEN 'warehouse_postponed'
@@ -168,6 +201,19 @@ const CUSTODY_SPLIT_SQL = `UPDATE orders SET custody_status = CASE WHEN status='
 async function migratePg() {
   await pool.query('ALTER TABLE areas ADD COLUMN IF NOT EXISTS default_cod_amount DOUBLE PRECISION DEFAULT 0');
   for (const [col, def] of ORDER_CUSTODY_COLUMNS) await pool.query('ALTER TABLE orders ADD COLUMN IF NOT EXISTS ' + col + ' ' + def);
+  for (const [col, def] of ORDER_FREEZE_COLUMNS) await pool.query('ALTER TABLE orders ADD COLUMN IF NOT EXISTS ' + col + ' ' + def.replace('REAL', 'DOUBLE PRECISION'));
+  await pool.query('ALTER TABLE merchant_statements ADD COLUMN IF NOT EXISTS payout_to_sender DOUBLE PRECISION DEFAULT 0');
+  await pool.query(FREEZE_BACKFILL_SQL);
+  await pool.query(`UPDATE orders SET
+    frozen_courier_fee = ROUND((COALESCE(frozen_courier_fee_base,0) * COALESCE(multiplier,1))::numeric, 2)::double precision,
+    frozen_office_service = CASE WHEN extra_bearer='company'
+      THEN ROUND((COALESCE(frozen_courier_fee_base,0) + COALESCE(frozen_company_profit_base,0))::numeric, 2)::double precision
+      ELSE ROUND((COALESCE(frozen_courier_fee_base,0) * COALESCE(multiplier,1) + COALESCE(frozen_company_profit_base,0))::numeric, 2)::double precision END,
+    frozen_company_profit = CASE WHEN extra_bearer='company'
+      THEN ROUND((COALESCE(frozen_courier_fee_base,0) + COALESCE(frozen_company_profit_base,0) - COALESCE(frozen_courier_fee_base,0) * COALESCE(multiplier,1))::numeric, 2)::double precision
+      ELSE ROUND(COALESCE(frozen_company_profit_base,0)::numeric, 2)::double precision END
+    WHERE frozen_courier_fee IS NULL`);
+  await pool.query(CURRENT_TRIP_BACKFILL_SQL);
   await pool.query("ALTER TABLE trips ADD COLUMN IF NOT EXISTS external_ref TEXT DEFAULT ''");
   await pool.query(CUSTODY_BACKFILL_SQL);
   await pool.query(CUSTODY_SPLIT_SQL);
@@ -184,6 +230,12 @@ function migrateSqlite() {
   if (!areaCols.includes('default_cod_amount')) sqlite.exec('ALTER TABLE areas ADD COLUMN default_cod_amount REAL DEFAULT 0');
   const orderCols = sqlite.prepare('PRAGMA table_info(orders)').all().map(c => c.name);
   for (const [col, def] of ORDER_CUSTODY_COLUMNS) if (!orderCols.includes(col)) sqlite.exec('ALTER TABLE orders ADD COLUMN ' + col + ' ' + def);
+  for (const [col, def] of ORDER_FREEZE_COLUMNS) if (!orderCols.includes(col)) sqlite.exec('ALTER TABLE orders ADD COLUMN ' + col + ' ' + def);
+  const stmtCols = sqlite.prepare('PRAGMA table_info(merchant_statements)').all().map(c => c.name);
+  if (!stmtCols.includes('payout_to_sender')) sqlite.exec('ALTER TABLE merchant_statements ADD COLUMN payout_to_sender REAL DEFAULT 0');
+  sqlite.exec(FREEZE_BACKFILL_SQL);
+  sqlite.exec(FREEZE_FINALS_BACKFILL_SQL);
+  sqlite.exec(CURRENT_TRIP_BACKFILL_SQL);
   const tripCols = sqlite.prepare('PRAGMA table_info(trips)').all().map(c => c.name);
   if (!tripCols.includes('external_ref')) sqlite.exec("ALTER TABLE trips ADD COLUMN external_ref TEXT DEFAULT ''");
   sqlite.exec(CUSTODY_BACKFILL_SQL);

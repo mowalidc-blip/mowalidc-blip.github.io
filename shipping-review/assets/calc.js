@@ -36,27 +36,42 @@
   }
 
   // order: {cod_amount, actual_collected_amount, status, multiplier, extraBearer,
-  //         evasionApproved, is_exchange, exchange_received}
+  //         evasionApproved, is_exchange, exchange_received,
+  //         frozen_courier_fee_base, frozen_company_profit_base,
+  //         frozen_courier_fee, frozen_office_service, frozen_company_profit,
+  //         delivery_channel}
   // area:  {courier_fee_base, company_profit_base}
+  // التجميد المالي: إن وُجدت قيم مجمدة على الشحنة فهي المرجع، وتعديل أسعار
+  // المنطقة لاحقًا لا يغيّر حسابات الشحنات القائمة ولا التقفيلات والكشوف.
   function computeOrderMoney(order, area) {
     var cod = round2(num(order.cod_amount));
-    var feeBase = round2(num(area && area.courier_fee_base));
-    var profitBase = round2(num(area && area.company_profit_base));
+    var hasFrozenBase = order.frozen_courier_fee_base !== null && order.frozen_courier_fee_base !== undefined;
+    var feeBase = hasFrozenBase ? round2(num(order.frozen_courier_fee_base)) : round2(num(area && area.courier_fee_base));
+    var profitBase = (order.frozen_company_profit_base !== null && order.frozen_company_profit_base !== undefined)
+      ? round2(num(order.frozen_company_profit_base)) : round2(num(area && area.company_profit_base));
     var multiplier = num(order.multiplier) || 1;
     var bearer = order.extraBearer === 'company' ? 'company' : 'sender';
 
-    var courierFee = round2(feeBase * multiplier);
-    var extra = round2(courierFee - feeBase);
-    var officeServiceFee, companyProfit, warning = '';
-
-    if (bearer === 'sender') {
-      companyProfit = profitBase;
-      officeServiceFee = round2(courierFee + companyProfit);
+    var courierFee, officeServiceFee, companyProfit, warning = '';
+    var hasFrozenFinals = order.frozen_courier_fee !== null && order.frozen_courier_fee !== undefined
+      && order.frozen_office_service !== null && order.frozen_office_service !== undefined
+      && order.frozen_company_profit !== null && order.frozen_company_profit !== undefined;
+    if (hasFrozenFinals) {
+      courierFee = round2(num(order.frozen_courier_fee));
+      officeServiceFee = round2(num(order.frozen_office_service));
+      companyProfit = round2(num(order.frozen_company_profit));
     } else {
-      officeServiceFee = round2(feeBase + profitBase);
-      companyProfit = round2(officeServiceFee - courierFee);
-      if (companyProfit < 0) warning = 'ربح الشركة سالب: زيادة معامل المندوب أكبر من ربح الشركة الأساسي.';
+      courierFee = round2(feeBase * multiplier);
+      if (bearer === 'sender') {
+        companyProfit = profitBase;
+        officeServiceFee = round2(courierFee + companyProfit);
+      } else {
+        officeServiceFee = round2(feeBase + profitBase);
+        companyProfit = round2(officeServiceFee - courierFee);
+      }
     }
+    var extra = round2(courierFee - feeBase);
+    if (bearer === 'company' && companyProfit < 0) warning = 'ربح الشركة سالب: زيادة معامل المندوب أكبر من ربح الشركة الأساسي.';
 
     var status = order.status || 'new';
     var actualCollected = 0;
@@ -67,9 +82,17 @@
 
     if (status === 'delivered') {
       actualCollected = cod;
-      courierDue = courierFee;
-      officeCharged = officeServiceFee;
-      companyEarned = companyProfit;
+      if (order.delivery_channel === 'office') {
+        // تسليم مكتبي: العميل استلم من المكتب؛ لا عمولة مندوب، وخدمة المكتب
+        // المحمّلة على الراسل تذهب كلها للشركة، وتدخل الكشف كتحصيل مكتبي.
+        courierDue = 0;
+        officeCharged = officeServiceFee;
+        companyEarned = officeServiceFee;
+      } else {
+        courierDue = courierFee;
+        officeCharged = officeServiceFee;
+        companyEarned = companyProfit;
+      }
     } else if (status === 'partial') {
       actualCollected = round2(num(order.actual_collected_amount));
       courierDue = courierFee;
@@ -216,6 +239,9 @@
   function applyPartial(order, data) {
     data = data || {};
     if (data.actual_collected_amount === undefined || data.actual_collected_amount === null || data.actual_collected_amount === '') return { ok: false, error: 'المحصل فعليًا إلزامي في التسليم الجزئي.' };
+    var collected = round2(num(data.actual_collected_amount));
+    var cod = round2(num(order.cod_amount));
+    if (!(collected > 0 && collected < cod)) return { ok: false, error: 'المحصل في التسليم الجزئي يجب أن يكون أكبر من صفر وأقل من قيمة البوليصة (' + cod + '). صفر يعني مرتجعًا، والقيمة الكاملة تعني تسليمًا كاملًا.' };
     if (!String(data.returnedPartDesc || '').trim() && !String(data.returnedPartPhoto || '').trim()) return { ok: false, error: 'وصف أو صورة الجزء المرتجع إلزامي.' };
     if (isSettled(order)) return { ok: false, error: 'الشحنة مُسوّاة (SETTLED) ولا تُعدّل.' };
     order.status = 'partial';
@@ -412,9 +438,34 @@
     return String(lastCode).trim() === c && (now - lastAt) < (windowMs || 2000) && (now - lastAt) >= 0;
   }
 
+  /* لقطة تجميد: تُنسخ أسعار المنطقة الحالية إلى الشحنة (أساس + قيم نهائية بالمعامل ومتحمل الزيادة).
+     تُستدعى لحظة الإنشاء وعند تعديل منطقة الشحنة/معاملها/متحمل الزيادة فقط. */
+  function freezeFromArea(order, area) {
+    var feeBase = round2(num(area && area.courier_fee_base));
+    var profitBase = round2(num(area && area.company_profit_base));
+    var multiplier = num(order.multiplier) || 1;
+    var bearer = order.extraBearer === 'company' ? 'company' : 'sender';
+    var courierFee = round2(feeBase * multiplier);
+    var officeServiceFee, companyProfit;
+    if (bearer === 'sender') {
+      companyProfit = profitBase;
+      officeServiceFee = round2(courierFee + companyProfit);
+    } else {
+      officeServiceFee = round2(feeBase + profitBase);
+      companyProfit = round2(officeServiceFee - courierFee);
+    }
+    return {
+      frozen_courier_fee_base: feeBase,
+      frozen_company_profit_base: profitBase,
+      frozen_courier_fee: courierFee,
+      frozen_office_service: officeServiceFee,
+      frozen_company_profit: companyProfit
+    };
+  }
+
   var api = {
     STATUSES: STATUSES, ROLES: ROLES, num: num, round2: round2, normalizePhone: normalizePhone,
-    shouldIgnoreScan: shouldIgnoreScan,
+    shouldIgnoreScan: shouldIgnoreScan, freezeFromArea: freezeFromArea,
     computeOrderMoney: computeOrderMoney, isParcelAccounted: isParcelAccounted, warehouseParcels: warehouseParcels,
     tripClosing: tripClosing, markTripEditedAfterClose: markTripEditedAfterClose, tripEditBadge: tripEditBadge,
     merchantStatementRows: merchantStatementRows, findDuplicates: findDuplicates, mergeCourierRouteOrder: mergeCourierRouteOrder,

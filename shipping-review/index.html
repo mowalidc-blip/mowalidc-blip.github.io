@@ -189,30 +189,15 @@
           <span id="ordersCount" class="muted"></span>
         </div>
         <div class="inline-form">
+          <select id="bulkTrip" aria-label="الرحلة المستهدفة"></select>
           <select id="bulkCourier"></select>
           <textarea id="bulkCodes" rows="2" placeholder="أو الصق أكواد الشحنات هنا (سطر أو فاصلة بين كل كود)"></textarea>
-          <button id="assignBulk" type="button" class="primary">إنشاء رحلة وإسناد المحدد أو الأكواد</button>
+          <button id="assignBulk" type="button" class="primary">إسناد المحدد أو الأكواد</button>
           <span id="selectedCount" class="muted"></span>
         </div>
+        <p class="muted">الإسناد للشحنات المستلمة بالمخزن فقط (جاهزة للتوزيع أو مؤجلة بالمخزن). الشحنة بانتظار الاستلام من الراسل تُرفض برسالة واضحة حتى يستلمها المخزن.</p>
         <div class="table-wrap"><table id="ordersTable" class="responsive-table"></table></div>
         <div id="ordersPager" class="pager"></div>
-      </section>
-
-      <section class="card">
-        <h3>تقفيلة رحلة</h3>
-        <div class="inline-form">
-          <select id="tripSelect"></select>
-          <button id="showClosing" type="button">معاينة التقفيلة</button>
-          <button id="cancelClose" type="button">إلغاء طلب التقفيلة</button>
-          <button id="printTrip" type="button">طباعة إيصال التقفيلة</button>
-        </div>
-        <div class="inline-form">
-          <label>الكاش المستلم فعليًا من المندوب
-            <input id="cashReceived" inputmode="decimal" placeholder="المبلغ المستلم">
-          </label>
-          <button id="closeTrip" type="button" class="primary">إغلاق نهائي</button>
-        </div>
-        <div id="tripReport" class="report"></div>
       </section>
 
       <section class="card">
@@ -232,6 +217,45 @@
       </section>
     </section>
 
+    <section id="tripsView" class="view" hidden>
+      <section class="card">
+        <h3>فتح رحلة جديدة</h3>
+        <div class="inline-form">
+          <select id="newTripCourier" aria-label="مندوب الرحلة"></select>
+          <button id="createTrip" type="button" class="primary">فتح رحلة للمندوب</button>
+        </div>
+        <p class="muted">بعد فتح الرحلة أضف إليها الشحنات الجاهزة بالمخزن من بطاقة إدارة الرحلة، ويمكن سحب إسناد أي شحنة لم تُسلَّم بعد ما دامت الرحلة نشطة.</p>
+      </section>
+
+      <section class="card">
+        <h3>الرحلات</h3>
+        <div class="table-wrap"><table id="tripsTable" class="responsive-table"></table></div>
+      </section>
+
+      <section class="card">
+        <h3>إدارة رحلة</h3>
+        <div id="tripManage"></div>
+      </section>
+
+      <section class="card">
+        <h3>تقفيلة رحلة</h3>
+        <div class="inline-form">
+          <select id="tripSelect"></select>
+          <button id="showClosing" type="button">معاينة التقفيلة</button>
+          <button id="cancelClose" type="button">إلغاء طلب التقفيلة</button>
+          <button id="printTrip" type="button">طباعة إيصال التقفيلة</button>
+        </div>
+        <div class="inline-form">
+          <label>الكاش المستلم فعليًا من المندوب
+            <input id="cashReceived" inputmode="decimal" placeholder="المبلغ المستلم">
+          </label>
+          <button id="closeTrip" type="button" class="primary">إغلاق نهائي</button>
+        </div>
+        <div id="tripReport" class="report"></div>
+      </section>
+
+    </section>
+
     <section id="sendersView" class="view" hidden>
       <section class="card">
         <h3>كشف حساب راسل</h3>
@@ -240,6 +264,8 @@
           <button id="showStatement" type="button" class="primary">عرض الكشف</button>
           <button id="closeStatementCarry" type="button">إغلاق وترحيل الرصيد</button>
           <button id="closeStatementCollect" type="button">إغلاق وتحصيل الرصيد السالب</button>
+          <button id="closeStatementPayout" type="button">إغلاق وصرف الرصيد للراسل</button>
+          <button id="payoutSender" type="button">صرف الرصيد المتاح</button>
           <button id="printStatement" type="button">طباعة الكشف</button>
           <button id="downloadStatementXlsx" type="button">تنزيل كشف XLSX</button>
         </div>
