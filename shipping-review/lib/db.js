@@ -17,7 +17,7 @@ let sqlite = null;
 let pool = null;
 let initPromise = null;
 /* عند تغيير الجداول أو الفهارس أو الترحيلات يجب رفع هذه النسخة حتى تُعاد التهيئة مرة واحدة. */
-const SCHEMA_VERSION = '2026-12-02-prelaunch-3a-v1';
+const SCHEMA_VERSION = '2026-12-02-aggregate-trips-v1';
 
 function pgSql(sql) {
   // ترجمة ? إلى $n خارج النصوص المفردة فقط، حتى لا تُفسد علامة استفهام داخل قيمة نصية.
@@ -38,22 +38,23 @@ const TABLES = [
   ['merchants', `id PK, name TEXT NOT NULL, phone TEXT DEFAULT '', opening_balance REAL DEFAULT 0, created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
   ['areas', `id PK, name TEXT NOT NULL, courier_fee_base REAL DEFAULT 0, company_profit_base REAL DEFAULT 0, default_cod_amount REAL DEFAULT 0`],
   ['merchant_area_prices', `id PK, merchant_id INTEGER NOT NULL REFERENCES merchants(id), area_id INTEGER NOT NULL REFERENCES areas(id), office_service REAL NOT NULL, courier_fee REAL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(merchant_id, area_id)`],
-  ['orders', `id PK, code TEXT UNIQUE NOT NULL, merchant_id INTEGER REFERENCES merchants(id), customer_name TEXT DEFAULT '', phone TEXT DEFAULT '', address TEXT DEFAULT '', area_id INTEGER REFERENCES areas(id), cod_amount REAL DEFAULT 0, actual_collected_amount REAL DEFAULT 0, status TEXT DEFAULT 'new', multiplier REAL DEFAULT 1, extra_bearer TEXT DEFAULT 'sender', frozen_courier_fee_base REAL, frozen_company_profit_base REAL, frozen_courier_fee REAL, frozen_office_service REAL, frozen_company_profit REAL, current_trip_id INTEGER, delivery_channel TEXT DEFAULT 'courier', is_exchange INTEGER DEFAULT 0, exchange_received INTEGER DEFAULT 0, warehouse_received INTEGER DEFAULT 0, postpone_count INTEGER DEFAULT 0, partial_desc TEXT DEFAULT '', partial_photo TEXT DEFAULT '', settled INTEGER DEFAULT 0, settled_in_trip_id INTEGER, statement_id INTEGER, custody_status TEXT DEFAULT 'awaiting_pickup', custody_since TEXT DEFAULT '', intake_batch_id INTEGER, received_at TEXT DEFAULT '', returned_at TEXT DEFAULT '', handover_id INTEGER, handed_to_sender_at TEXT DEFAULT '', external_ref TEXT DEFAULT '', notes TEXT DEFAULT '', status_reason_code TEXT DEFAULT '', status_reason_note TEXT DEFAULT '', status_reason_at TEXT DEFAULT '', status_reason_by TEXT DEFAULT '', order_photo_name TEXT DEFAULT '', incident_type TEXT DEFAULT '', incident_bearer TEXT DEFAULT '', incident_amount REAL DEFAULT 0, incident_note TEXT DEFAULT '', incident_by TEXT DEFAULT '', incident_at TEXT DEFAULT '', incident_trip_id INTEGER, incident_courier_user_id INTEGER, incident_ledger_id INTEGER, allow_open INTEGER DEFAULT 0, incident_scope TEXT DEFAULT '', version INTEGER DEFAULT 1, created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP`],
+  ['orders', `id PK, code TEXT UNIQUE NOT NULL, merchant_id INTEGER REFERENCES merchants(id), customer_name TEXT DEFAULT '', phone TEXT DEFAULT '', address TEXT DEFAULT '', area_id INTEGER REFERENCES areas(id), cod_amount REAL DEFAULT 0, actual_collected_amount REAL DEFAULT 0, status TEXT DEFAULT 'new', multiplier REAL DEFAULT 1, extra_bearer TEXT DEFAULT 'sender', frozen_courier_fee_base REAL, frozen_company_profit_base REAL, frozen_courier_fee REAL, frozen_office_service REAL, frozen_company_profit REAL, current_trip_id INTEGER, current_trip_courier_id INTEGER, delivery_channel TEXT DEFAULT 'courier', is_exchange INTEGER DEFAULT 0, exchange_received INTEGER DEFAULT 0, warehouse_received INTEGER DEFAULT 0, postpone_count INTEGER DEFAULT 0, partial_desc TEXT DEFAULT '', partial_photo TEXT DEFAULT '', settled INTEGER DEFAULT 0, settled_in_trip_id INTEGER, settled_in_trip_courier_id INTEGER, statement_id INTEGER, custody_status TEXT DEFAULT 'awaiting_pickup', custody_since TEXT DEFAULT '', intake_batch_id INTEGER, received_at TEXT DEFAULT '', returned_at TEXT DEFAULT '', handover_id INTEGER, handed_to_sender_at TEXT DEFAULT '', external_ref TEXT DEFAULT '', notes TEXT DEFAULT '', status_reason_code TEXT DEFAULT '', status_reason_note TEXT DEFAULT '', status_reason_at TEXT DEFAULT '', status_reason_by TEXT DEFAULT '', order_photo_name TEXT DEFAULT '', incident_type TEXT DEFAULT '', incident_bearer TEXT DEFAULT '', incident_amount REAL DEFAULT 0, incident_note TEXT DEFAULT '', incident_by TEXT DEFAULT '', incident_at TEXT DEFAULT '', incident_trip_id INTEGER, incident_trip_courier_id INTEGER, incident_courier_user_id INTEGER, incident_ledger_id INTEGER, allow_open INTEGER DEFAULT 0, incident_scope TEXT DEFAULT '', version INTEGER DEFAULT 1, created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP`],
   ['intake_batches', `id PK, merchant_id INTEGER REFERENCES merchants(id), source_name TEXT DEFAULT '', expected_count INTEGER DEFAULT 0, created_by TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
   ['intake_receipts', `id PK, merchant_id INTEGER NOT NULL REFERENCES merchants(id), declared_count INTEGER DEFAULT 0, received_count INTEGER DEFAULT 0, shortage_count INTEGER DEFAULT 0, extra_count INTEGER DEFAULT 0, codes_json TEXT DEFAULT '[]', rejected_json TEXT DEFAULT '[]', created_by TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
   ['return_handovers', `id PK, merchant_id INTEGER NOT NULL REFERENCES merchants(id), order_count INTEGER DEFAULT 0, codes_json TEXT DEFAULT '[]', created_by TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
   ['cloud_events', `id PK, event_id TEXT UNIQUE, type TEXT DEFAULT '', external_ref TEXT DEFAULT '', courier_username TEXT DEFAULT '', payload_json TEXT DEFAULT '{}', created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
-  ['trips', `id PK, courier_user_id INTEGER NOT NULL REFERENCES users(id), status TEXT DEFAULT 'active', cash_received REAL, cash_shortage REAL DEFAULT 0, close_requested_by TEXT DEFAULT '', close_requested_at TEXT DEFAULT '', closed_by TEXT DEFAULT '', closed_at TEXT DEFAULT '', edited_after_close INTEGER DEFAULT 0, edit_count INTEGER DEFAULT 0, last_edited_by TEXT DEFAULT '', last_edited_at TEXT DEFAULT '', last_edit_reason TEXT DEFAULT '', treasury_diff_total REAL DEFAULT 0, external_ref TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
-  ['trip_orders', `id PK, trip_id INTEGER NOT NULL REFERENCES trips(id), order_id INTEGER NOT NULL REFERENCES orders(id), attempt_no INTEGER DEFAULT 1, assigned_at TEXT DEFAULT CURRENT_TIMESTAMP, result_status TEXT DEFAULT '', closed_at TEXT DEFAULT '', UNIQUE(trip_id, order_id)`],
-  ['evasion_requests', `id PK, order_id INTEGER NOT NULL REFERENCES orders(id), trip_id INTEGER, courier_user_id INTEGER, location_text TEXT DEFAULT '', lat REAL, lng REAL, gps INTEGER DEFAULT 0, photo_path TEXT DEFAULT '', photo_name TEXT DEFAULT '', status TEXT DEFAULT 'pending', reviewed_by TEXT DEFAULT '', reviewed_at TEXT DEFAULT '', reject_target TEXT DEFAULT 'postponed', created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
-  ['courier_ledger', `id PK, courier_user_id INTEGER NOT NULL, trip_id INTEGER, amount REAL NOT NULL, reason TEXT DEFAULT '', order_code TEXT DEFAULT '', created_by TEXT DEFAULT '', settled_by_trip_id INTEGER, created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
+  ['trips', `id PK, trip_code TEXT DEFAULT '', title TEXT DEFAULT '', trip_date TEXT DEFAULT '', status TEXT DEFAULT 'active', closed_at TEXT DEFAULT '', closed_by TEXT DEFAULT '', close_exception_reason TEXT DEFAULT '', courier_user_id INTEGER REFERENCES users(id), cash_received REAL, cash_shortage REAL DEFAULT 0, close_requested_by TEXT DEFAULT '', close_requested_at TEXT DEFAULT '', edited_after_close INTEGER DEFAULT 0, edit_count INTEGER DEFAULT 0, last_edited_by TEXT DEFAULT '', last_edited_at TEXT DEFAULT '', last_edit_reason TEXT DEFAULT '', treasury_diff_total REAL DEFAULT 0, external_ref TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
+  ['trip_couriers', `id PK, trip_id INTEGER NOT NULL REFERENCES trips(id), courier_user_id INTEGER NOT NULL REFERENCES users(id), status TEXT DEFAULT 'active', close_requested_by TEXT DEFAULT '', close_requested_at TEXT DEFAULT '', closed_by TEXT DEFAULT '', closed_at TEXT DEFAULT '', cash_received REAL, cash_shortage REAL DEFAULT 0, expected_cash REAL, courier_net_fee REAL, edited_after_close INTEGER DEFAULT 0, edit_count INTEGER DEFAULT 0, last_edited_by TEXT DEFAULT '', last_edited_at TEXT DEFAULT '', last_edit_reason TEXT DEFAULT '', treasury_diff_total REAL DEFAULT 0, version INTEGER DEFAULT 1, external_ref TEXT DEFAULT '', locked_at TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(trip_id, courier_user_id)`],
+  ['trip_orders', `id PK, trip_id INTEGER NOT NULL REFERENCES trips(id), trip_courier_id INTEGER NOT NULL REFERENCES trip_couriers(id), order_id INTEGER NOT NULL REFERENCES orders(id), attempt_no INTEGER DEFAULT 1, assigned_at TEXT DEFAULT CURRENT_TIMESTAMP, result_status TEXT DEFAULT '', transferred_to_trip_courier_id INTEGER, closed_at TEXT DEFAULT ''`],
+  ['evasion_requests', `id PK, order_id INTEGER NOT NULL REFERENCES orders(id), trip_id INTEGER, trip_courier_id INTEGER, courier_user_id INTEGER, location_text TEXT DEFAULT '', lat REAL, lng REAL, gps INTEGER DEFAULT 0, photo_path TEXT DEFAULT '', photo_name TEXT DEFAULT '', status TEXT DEFAULT 'pending', reviewed_by TEXT DEFAULT '', reviewed_at TEXT DEFAULT '', reject_target TEXT DEFAULT 'postponed', created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
+  ['courier_ledger', `id PK, courier_user_id INTEGER NOT NULL, trip_id INTEGER, trip_courier_id INTEGER, amount REAL NOT NULL, reason TEXT DEFAULT '', order_code TEXT DEFAULT '', created_by TEXT DEFAULT '', settled_by_trip_id INTEGER, settled_by_trip_courier_id INTEGER, created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
   ['merchant_statements', `id PK, merchant_id INTEGER NOT NULL, opening_balance REAL DEFAULT 0, period_net REAL DEFAULT 0, closing_balance REAL DEFAULT 0, next_opening_balance REAL DEFAULT 0, collection_from_sender REAL DEFAULT 0, payout_to_sender REAL DEFAULT 0, closed_by TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
   ['merchant_payouts', `id PK, merchant_id INTEGER NOT NULL REFERENCES merchants(id), amount REAL NOT NULL, statement_id INTEGER, method TEXT DEFAULT 'cash', note TEXT DEFAULT '', created_by TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
   ['audit_logs', `id PK, user_id INTEGER, user_name TEXT DEFAULT '', action TEXT NOT NULL, entity TEXT DEFAULT '', entity_id TEXT DEFAULT '', before_json TEXT DEFAULT '', after_json TEXT DEFAULT '', reason TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
   ['settings', `key TEXT PRIMARY KEY, value TEXT NOT NULL`],
   ['import_templates', `id PK, name TEXT NOT NULL, merchant_id INTEGER REFERENCES merchants(id), merchant_name TEXT DEFAULT '', mapping_json TEXT NOT NULL, created_by TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(name, merchant_name)`],
-  ['sync_operations', `id PK, client_op_id TEXT NOT NULL, event_id TEXT DEFAULT '', user_id INTEGER NOT NULL, kind TEXT NOT NULL, action TEXT DEFAULT '', order_id INTEGER, trip_id INTEGER, base_version INTEGER, status TEXT NOT NULL, result_json TEXT DEFAULT '', client_created_at TEXT DEFAULT '', received_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(user_id, client_op_id)`],
-  ['sync_exceptions', `id PK, event_id TEXT NOT NULL, user_id INTEGER NOT NULL, action TEXT NOT NULL, order_id INTEGER, trip_id INTEGER, reason TEXT NOT NULL, payload_json TEXT DEFAULT '', status TEXT DEFAULT 'open', resolution TEXT DEFAULT '', resolved_by TEXT DEFAULT '', resolved_at TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
+  ['sync_operations', `id PK, client_op_id TEXT NOT NULL, event_id TEXT DEFAULT '', user_id INTEGER NOT NULL, kind TEXT NOT NULL, action TEXT DEFAULT '', order_id INTEGER, trip_id INTEGER, trip_courier_id INTEGER, base_version INTEGER, status TEXT NOT NULL, result_json TEXT DEFAULT '', client_created_at TEXT DEFAULT '', received_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(user_id, client_op_id)`],
+  ['sync_exceptions', `id PK, event_id TEXT NOT NULL, user_id INTEGER NOT NULL, action TEXT NOT NULL, order_id INTEGER, trip_id INTEGER, trip_courier_id INTEGER, reason TEXT NOT NULL, payload_json TEXT DEFAULT '', status TEXT DEFAULT 'open', resolution TEXT DEFAULT '', resolved_by TEXT DEFAULT '', resolved_at TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
   ['sync_conflicts', `id PK, client_op_id TEXT NOT NULL, user_id INTEGER NOT NULL, kind TEXT NOT NULL, reason TEXT NOT NULL, payload_json TEXT DEFAULT '', status TEXT DEFAULT 'open', created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
   ['sync_photos', `id PK, user_id INTEGER NOT NULL, client_photo_id TEXT NOT NULL, photo_name TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(user_id, client_photo_id)`],
   ['idempotency_keys', `id PK, scope TEXT NOT NULL, idem_key TEXT NOT NULL, user_id INTEGER, request_hash TEXT DEFAULT '', response_json TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(scope, idem_key)`]
@@ -68,13 +69,21 @@ const INDEXES = [
   'CREATE INDEX IF NOT EXISTS idx_orders_area ON orders(area_id)',
   'CREATE INDEX IF NOT EXISTS idx_orders_warehouse ON orders(status, warehouse_received, settled)',
   'CREATE INDEX IF NOT EXISTS idx_orders_phone ON orders(phone)',
-  'CREATE INDEX IF NOT EXISTS idx_trips_courier_status ON trips(courier_user_id, status)',
+  'CREATE INDEX IF NOT EXISTS idx_trips_status_date ON trips(status, trip_date)',
   'CREATE INDEX IF NOT EXISTS idx_trips_closed ON trips(closed_at)',
+  'CREATE INDEX IF NOT EXISTS idx_trip_couriers_trip_status ON trip_couriers(trip_id, status)',
+  'CREATE INDEX IF NOT EXISTS idx_trip_couriers_courier_status ON trip_couriers(courier_user_id, status)',
+  'CREATE INDEX IF NOT EXISTS idx_trip_couriers_closed ON trip_couriers(closed_at)',
   'CREATE INDEX IF NOT EXISTS idx_trip_orders_trip ON trip_orders(trip_id)',
+  'CREATE INDEX IF NOT EXISTS idx_trip_orders_trip_courier ON trip_orders(trip_courier_id)',
   'CREATE INDEX IF NOT EXISTS idx_trip_orders_order ON trip_orders(order_id)',
+  'CREATE INDEX IF NOT EXISTS idx_trip_orders_active_order ON trip_orders(order_id, closed_at)',
   'CREATE INDEX IF NOT EXISTS idx_evasion_order ON evasion_requests(order_id, status)',
   'CREATE INDEX IF NOT EXISTS idx_evasion_trip ON evasion_requests(trip_id, status)',
+  'CREATE INDEX IF NOT EXISTS idx_evasion_trip_courier ON evasion_requests(trip_courier_id, status)',
   'CREATE INDEX IF NOT EXISTS idx_ledger_courier_open ON courier_ledger(courier_user_id, settled_by_trip_id)',
+  'CREATE INDEX IF NOT EXISTS idx_ledger_courier_section_open ON courier_ledger(courier_user_id, settled_by_trip_courier_id)',
+  'CREATE INDEX IF NOT EXISTS idx_ledger_trip_courier ON courier_ledger(trip_courier_id)',
   'CREATE INDEX IF NOT EXISTS idx_ledger_created ON courier_ledger(created_at)',
   'CREATE INDEX IF NOT EXISTS idx_statements_merchant ON merchant_statements(merchant_id)',
   'CREATE INDEX IF NOT EXISTS idx_statements_created ON merchant_statements(created_at)',
@@ -82,12 +91,14 @@ const INDEXES = [
   'CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_logs(action)',
   'CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at)',
   'CREATE INDEX IF NOT EXISTS idx_sync_exceptions_open ON sync_exceptions(status, trip_id)',
+  'CREATE INDEX IF NOT EXISTS idx_sync_exceptions_section ON sync_exceptions(status, trip_courier_id)',
   'CREATE INDEX IF NOT EXISTS idx_orders_custody ON orders(custody_status, custody_since)',
   'CREATE INDEX IF NOT EXISTS idx_orders_custody_merchant ON orders(merchant_id, custody_status)',
   'CREATE INDEX IF NOT EXISTS idx_orders_intake_batch ON orders(intake_batch_id)',
   'CREATE INDEX IF NOT EXISTS idx_orders_customer ON orders(customer_name)',
   'CREATE INDEX IF NOT EXISTS idx_orders_recent ON orders(created_at, id)',
   'CREATE INDEX IF NOT EXISTS idx_orders_current_trip ON orders(current_trip_id)',
+  'CREATE INDEX IF NOT EXISTS idx_orders_current_trip_courier ON orders(current_trip_courier_id)',
   'CREATE INDEX IF NOT EXISTS idx_payouts_merchant ON merchant_payouts(merchant_id)',
   'CREATE INDEX IF NOT EXISTS idx_intake_receipts_merchant ON intake_receipts(merchant_id, created_at)',
   'CREATE INDEX IF NOT EXISTS idx_orders_incident ON orders(incident_type, incident_bearer)',
@@ -207,10 +218,85 @@ const FREEZE_FINALS_BACKFILL_SQL = `UPDATE orders SET
     THEN ROUND(COALESCE(frozen_courier_fee_base,0) + COALESCE(frozen_company_profit_base,0) - COALESCE(frozen_courier_fee_base,0) * COALESCE(multiplier,1), 2)
     ELSE ROUND(COALESCE(frozen_company_profit_base,0), 2) END
   WHERE frozen_courier_fee IS NULL`;
-const CURRENT_TRIP_BACKFILL_SQL = `UPDATE orders SET current_trip_id = (
-  SELECT to2.trip_id FROM trip_orders to2 JOIN trips t ON t.id = to2.trip_id
-  WHERE to2.order_id = orders.id AND t.status IN ('active','awaiting_close') ORDER BY to2.id DESC LIMIT 1)
-  WHERE current_trip_id IS NULL`;
+/* الرحلة المجمعة: الرحلة تضم كل المناديب، ولكل مندوب قسم تقفيلة مستقل داخلها.
+   الترحيل يحوّل كل رحلة قديمة (مندوب واحد) إلى قسم 1:1 بنفس أرقام الكاش والتقفيلة،
+   ثم يربط الشحنات والقيود والتهربات والاستثناءات بالقسم حتى لا تتغير الكشوف. */
+const ORDER_AGGREGATE_COLUMNS = [
+  ['current_trip_courier_id', 'INTEGER'],
+  ['settled_in_trip_courier_id', 'INTEGER'],
+  ['incident_trip_courier_id', 'INTEGER']
+];
+const TRIP_AGGREGATE_COLUMNS = [
+  ['trip_code', "TEXT DEFAULT ''"],
+  ['title', "TEXT DEFAULT ''"],
+  ['trip_date', "TEXT DEFAULT ''"],
+  ['close_exception_reason', "TEXT DEFAULT ''"],
+  ['external_ref', "TEXT DEFAULT ''"]
+];
+const TRIP_ORDER_AGGREGATE_COLUMNS = [
+  ['trip_courier_id', 'INTEGER'],
+  ['transferred_to_trip_courier_id', 'INTEGER']
+];
+const TRIP_IDENTITY_BACKFILL_SQL = `UPDATE trips SET
+  trip_code = CASE WHEN COALESCE(trip_code,'')='' THEN 'TRIP-' || id ELSE trip_code END,
+  title = CASE WHEN COALESCE(title,'')='' THEN 'رحلة ' || id ELSE title END,
+  trip_date = CASE WHEN COALESCE(trip_date,'')='' THEN substr(COALESCE(created_at,''),1,10) ELSE trip_date END`;
+const TRIP_COURIER_BACKFILL_SQL = `INSERT INTO trip_couriers(trip_id,courier_user_id,status,close_requested_by,close_requested_at,closed_by,closed_at,cash_received,cash_shortage,edited_after_close,edit_count,last_edited_by,last_edited_at,last_edit_reason,treasury_diff_total,external_ref)
+  SELECT id, courier_user_id,
+    CASE WHEN status IN ('closed','closed_archived') THEN 'closed' WHEN status IN ('awaiting_close','locked') THEN 'awaiting_close' ELSE 'active' END,
+    COALESCE(close_requested_by,''), COALESCE(close_requested_at,''), COALESCE(closed_by,''),
+    CASE WHEN status IN ('closed','closed_archived') THEN COALESCE(closed_at,'') ELSE '' END,
+    cash_received, COALESCE(cash_shortage,0), COALESCE(edited_after_close,0), COALESCE(edit_count,0),
+    COALESCE(last_edited_by,''), COALESCE(last_edited_at,''), COALESCE(last_edit_reason,''), COALESCE(treasury_diff_total,0),
+    CASE WHEN COALESCE(external_ref,'')<>'' THEN external_ref || '-courier-' || courier_user_id ELSE '' END
+  FROM trips WHERE courier_user_id IS NOT NULL
+    AND NOT EXISTS (SELECT 1 FROM trip_couriers tc WHERE tc.trip_id=trips.id AND tc.courier_user_id=trips.courier_user_id)`;
+const TRIP_STATUS_MAP_SQL = `UPDATE trips SET status = CASE WHEN status IN ('closed','closed_archived') THEN 'closed' ELSE 'active' END`;
+const TRIP_ORDER_SECTION_BACKFILL_SQL = `UPDATE trip_orders SET trip_courier_id = (
+  SELECT tc.id FROM trip_couriers tc JOIN trips t ON t.id=tc.trip_id
+  WHERE tc.trip_id=trip_orders.trip_id AND tc.courier_user_id=t.courier_user_id ORDER BY tc.id LIMIT 1)
+  WHERE trip_courier_id IS NULL`;
+const ORDER_SECTION_BACKFILL_SQL = [
+  `UPDATE orders SET current_trip_courier_id = (
+    SELECT to2.trip_courier_id FROM trip_orders to2 JOIN trip_couriers tc ON tc.id=to2.trip_courier_id
+    WHERE to2.order_id=orders.id AND tc.status IN ('active','awaiting_close') AND COALESCE(to2.result_status,'')<>'transferred_out'
+    ORDER BY to2.id DESC LIMIT 1) WHERE current_trip_courier_id IS NULL`,
+  `UPDATE orders SET current_trip_id = (
+    SELECT to2.trip_id FROM trip_orders to2 JOIN trip_couriers tc ON tc.id=to2.trip_courier_id
+    WHERE to2.order_id=orders.id AND tc.status IN ('active','awaiting_close') AND COALESCE(to2.result_status,'')<>'transferred_out'
+    ORDER BY to2.id DESC LIMIT 1) WHERE current_trip_id IS NULL`,
+  `UPDATE orders SET settled_in_trip_courier_id = (
+    SELECT tc.id FROM trip_couriers tc JOIN trips t ON t.id=tc.trip_id
+    WHERE tc.trip_id=orders.settled_in_trip_id AND tc.courier_user_id=t.courier_user_id ORDER BY tc.id LIMIT 1)
+    WHERE settled_in_trip_id IS NOT NULL AND settled_in_trip_courier_id IS NULL`,
+  `UPDATE orders SET incident_trip_courier_id = (
+    SELECT tc.id FROM trip_couriers tc
+    WHERE tc.trip_id=orders.incident_trip_id AND (orders.incident_courier_user_id IS NULL OR tc.courier_user_id=orders.incident_courier_user_id)
+    ORDER BY tc.id LIMIT 1)
+    WHERE incident_trip_id IS NOT NULL AND incident_trip_courier_id IS NULL`
+];
+const EVASION_SECTION_BACKFILL_SQL = `UPDATE evasion_requests SET trip_courier_id = (
+  SELECT tc.id FROM trip_couriers tc
+  WHERE tc.trip_id=evasion_requests.trip_id AND (evasion_requests.courier_user_id IS NULL OR tc.courier_user_id=evasion_requests.courier_user_id)
+  ORDER BY tc.id LIMIT 1) WHERE trip_id IS NOT NULL AND trip_courier_id IS NULL`;
+const LEDGER_SECTION_BACKFILL_SQL = [
+  `UPDATE courier_ledger SET trip_courier_id = (
+    SELECT tc.id FROM trip_couriers tc WHERE tc.trip_id=courier_ledger.trip_id AND tc.courier_user_id=courier_ledger.courier_user_id ORDER BY tc.id LIMIT 1)
+    WHERE trip_id IS NOT NULL AND trip_courier_id IS NULL`,
+  `UPDATE courier_ledger SET settled_by_trip_courier_id = (
+    SELECT tc.id FROM trip_couriers tc WHERE tc.trip_id=courier_ledger.settled_by_trip_id AND tc.courier_user_id=courier_ledger.courier_user_id ORDER BY tc.id LIMIT 1)
+    WHERE settled_by_trip_id IS NOT NULL AND settled_by_trip_courier_id IS NULL`
+];
+const SYNC_SECTION_BACKFILL_SQL = [
+  `UPDATE sync_exceptions SET trip_courier_id = (
+    SELECT tc.id FROM trip_couriers tc WHERE tc.trip_id=sync_exceptions.trip_id
+    ORDER BY CASE WHEN tc.courier_user_id=sync_exceptions.user_id THEN 0 ELSE 1 END, tc.id LIMIT 1)
+    WHERE trip_id IS NOT NULL AND trip_courier_id IS NULL`,
+  `UPDATE sync_operations SET trip_courier_id = (
+    SELECT tc.id FROM trip_couriers tc WHERE tc.trip_id=sync_operations.trip_id
+    ORDER BY CASE WHEN tc.courier_user_id=sync_operations.user_id THEN 0 ELSE 1 END, tc.id LIMIT 1)
+    WHERE trip_id IS NOT NULL AND trip_courier_id IS NULL`
+];
 /* استنتاج العهدة للشحنات القائمة قبل جولة الحجم من حالتها الحالية، حتى لا تظهر راكدة بلا مكان. */
 const CUSTODY_BACKFILL_SQL = `UPDATE orders SET custody_status = CASE
     WHEN status='postponed' AND warehouse_received=1 THEN 'warehouse_postponed'
@@ -233,6 +319,75 @@ const ORDER_PRELAUNCH_COLUMNS = [
   ['incident_scope', "TEXT DEFAULT ''"]
 ];
 
+async function migrateAggregatePg(q) {
+  await q(`CREATE TABLE IF NOT EXISTS trip_couriers(id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, trip_id INTEGER NOT NULL REFERENCES trips(id), courier_user_id INTEGER NOT NULL REFERENCES users(id), status TEXT DEFAULT 'active', close_requested_by TEXT DEFAULT '', close_requested_at TEXT DEFAULT '', closed_by TEXT DEFAULT '', closed_at TEXT DEFAULT '', cash_received DOUBLE PRECISION, cash_shortage DOUBLE PRECISION DEFAULT 0, expected_cash DOUBLE PRECISION, courier_net_fee DOUBLE PRECISION, edited_after_close INTEGER DEFAULT 0, edit_count INTEGER DEFAULT 0, last_edited_by TEXT DEFAULT '', last_edited_at TEXT DEFAULT '', last_edit_reason TEXT DEFAULT '', treasury_diff_total DOUBLE PRECISION DEFAULT 0, version INTEGER DEFAULT 1, external_ref TEXT DEFAULT '', locked_at TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(trip_id, courier_user_id))`);
+  for (const [col, def] of ORDER_AGGREGATE_COLUMNS) await q('ALTER TABLE orders ADD COLUMN IF NOT EXISTS ' + col + ' ' + def);
+  for (const [col, def] of TRIP_AGGREGATE_COLUMNS) await q('ALTER TABLE trips ADD COLUMN IF NOT EXISTS ' + col + ' ' + def);
+  for (const [col, def] of TRIP_ORDER_AGGREGATE_COLUMNS) await q('ALTER TABLE trip_orders ADD COLUMN IF NOT EXISTS ' + col + ' ' + def);
+  await q('ALTER TABLE evasion_requests ADD COLUMN IF NOT EXISTS trip_courier_id INTEGER');
+  await q('ALTER TABLE courier_ledger ADD COLUMN IF NOT EXISTS trip_courier_id INTEGER');
+  await q('ALTER TABLE courier_ledger ADD COLUMN IF NOT EXISTS settled_by_trip_courier_id INTEGER');
+  await q('ALTER TABLE sync_operations ADD COLUMN IF NOT EXISTS trip_courier_id INTEGER');
+  await q('ALTER TABLE sync_exceptions ADD COLUMN IF NOT EXISTS trip_courier_id INTEGER');
+  await q('ALTER TABLE trips ALTER COLUMN courier_user_id DROP NOT NULL');
+  await q(TRIP_IDENTITY_BACKFILL_SQL);
+  await q(TRIP_COURIER_BACKFILL_SQL);
+  await q(TRIP_ORDER_SECTION_BACKFILL_SQL);
+  for (const sql of ORDER_SECTION_BACKFILL_SQL) await q(sql);
+  await q(EVASION_SECTION_BACKFILL_SQL);
+  for (const sql of LEDGER_SECTION_BACKFILL_SQL) await q(sql);
+  for (const sql of SYNC_SECTION_BACKFILL_SQL) await q(sql);
+  await q(TRIP_STATUS_MAP_SQL);
+  const uniques = await q("SELECT conname FROM pg_constraint WHERE conrelid='trip_orders'::regclass AND contype='u'");
+  for (const r of uniques.rows) await q('ALTER TABLE trip_orders DROP CONSTRAINT "' + String(r.conname).replace(/"/g, '') + '"');
+  await q('ALTER TABLE trip_orders ALTER COLUMN trip_courier_id SET NOT NULL');
+}
+function sqliteColumns(table) { return sqlite.prepare('PRAGMA table_info(' + table + ')').all(); }
+function sqliteAddColumns(table, columns) {
+  const existing = sqliteColumns(table).map(c => c.name);
+  for (const [col, def] of columns) if (!existing.includes(col)) sqlite.exec('ALTER TABLE ' + table + ' ADD COLUMN ' + col + ' ' + def);
+}
+function migrateAggregateSqlite() {
+  sqlite.exec(`CREATE TABLE IF NOT EXISTS trip_couriers(id INTEGER PRIMARY KEY AUTOINCREMENT, trip_id INTEGER NOT NULL REFERENCES trips(id), courier_user_id INTEGER NOT NULL REFERENCES users(id), status TEXT DEFAULT 'active', close_requested_by TEXT DEFAULT '', close_requested_at TEXT DEFAULT '', closed_by TEXT DEFAULT '', closed_at TEXT DEFAULT '', cash_received REAL, cash_shortage REAL DEFAULT 0, expected_cash REAL, courier_net_fee REAL, edited_after_close INTEGER DEFAULT 0, edit_count INTEGER DEFAULT 0, last_edited_by TEXT DEFAULT '', last_edited_at TEXT DEFAULT '', last_edit_reason TEXT DEFAULT '', treasury_diff_total REAL DEFAULT 0, version INTEGER DEFAULT 1, external_ref TEXT DEFAULT '', locked_at TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(trip_id, courier_user_id))`);
+  sqliteAddColumns('orders', ORDER_AGGREGATE_COLUMNS);
+  sqliteAddColumns('trips', TRIP_AGGREGATE_COLUMNS);
+  sqliteAddColumns('trip_orders', TRIP_ORDER_AGGREGATE_COLUMNS);
+  sqliteAddColumns('evasion_requests', [['trip_courier_id', 'INTEGER']]);
+  sqliteAddColumns('courier_ledger', [['trip_courier_id', 'INTEGER'], ['settled_by_trip_courier_id', 'INTEGER']]);
+  sqliteAddColumns('sync_operations', [['trip_courier_id', 'INTEGER']]);
+  sqliteAddColumns('sync_exceptions', [['trip_courier_id', 'INTEGER']]);
+  sqlite.exec(TRIP_IDENTITY_BACKFILL_SQL);
+  sqlite.exec(TRIP_COURIER_BACKFILL_SQL);
+  sqlite.exec(TRIP_ORDER_SECTION_BACKFILL_SQL);
+  for (const sql of ORDER_SECTION_BACKFILL_SQL) sqlite.exec(sql);
+  sqlite.exec(EVASION_SECTION_BACKFILL_SQL);
+  for (const sql of LEDGER_SECTION_BACKFILL_SQL) sqlite.exec(sql);
+  for (const sql of SYNC_SECTION_BACKFILL_SQL) sqlite.exec(sql);
+  const tripCourierCol = sqliteColumns('trips').find(c => c.name === 'courier_user_id');
+  if (tripCourierCol && Number(tripCourierCol.notnull) === 1) {
+    sqlite.exec(`PRAGMA foreign_keys=OFF; PRAGMA legacy_alter_table=ON; BEGIN;
+      CREATE TABLE trips_new(id INTEGER PRIMARY KEY AUTOINCREMENT, trip_code TEXT DEFAULT '', title TEXT DEFAULT '', trip_date TEXT DEFAULT '', status TEXT DEFAULT 'active', closed_at TEXT DEFAULT '', closed_by TEXT DEFAULT '', close_exception_reason TEXT DEFAULT '', courier_user_id INTEGER REFERENCES users(id), cash_received REAL, cash_shortage REAL DEFAULT 0, close_requested_by TEXT DEFAULT '', close_requested_at TEXT DEFAULT '', edited_after_close INTEGER DEFAULT 0, edit_count INTEGER DEFAULT 0, last_edited_by TEXT DEFAULT '', last_edited_at TEXT DEFAULT '', last_edit_reason TEXT DEFAULT '', treasury_diff_total REAL DEFAULT 0, external_ref TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+      INSERT INTO trips_new(id,trip_code,title,trip_date,status,closed_at,closed_by,close_exception_reason,courier_user_id,cash_received,cash_shortage,close_requested_by,close_requested_at,edited_after_close,edit_count,last_edited_by,last_edited_at,last_edit_reason,treasury_diff_total,external_ref,created_at)
+        SELECT id,trip_code,title,trip_date,CASE WHEN status IN ('closed','closed_archived') THEN 'closed' ELSE 'active' END,closed_at,closed_by,close_exception_reason,courier_user_id,cash_received,cash_shortage,close_requested_by,close_requested_at,edited_after_close,edit_count,last_edited_by,last_edited_at,last_edit_reason,treasury_diff_total,external_ref,created_at FROM trips;
+      DROP TABLE trips;
+      ALTER TABLE trips_new RENAME TO trips;
+      COMMIT; PRAGMA legacy_alter_table=OFF; PRAGMA foreign_keys=ON;`);
+  } else {
+    sqlite.exec(TRIP_STATUS_MAP_SQL);
+  }
+  const tripOrdersSql = (sqlite.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='trip_orders'").get() || {}).sql || '';
+  const tripCourierLinkCol = sqliteColumns('trip_orders').find(c => c.name === 'trip_courier_id');
+  if (tripOrdersSql.includes('UNIQUE(trip_id, order_id)') || !tripCourierLinkCol || Number(tripCourierLinkCol.notnull) !== 1) {
+    sqlite.exec(`PRAGMA foreign_keys=OFF; PRAGMA legacy_alter_table=ON; BEGIN;
+      CREATE TABLE trip_orders_new(id INTEGER PRIMARY KEY AUTOINCREMENT, trip_id INTEGER NOT NULL REFERENCES trips(id), trip_courier_id INTEGER NOT NULL REFERENCES trip_couriers(id), order_id INTEGER NOT NULL REFERENCES orders(id), attempt_no INTEGER DEFAULT 1, assigned_at TEXT DEFAULT CURRENT_TIMESTAMP, result_status TEXT DEFAULT '', transferred_to_trip_courier_id INTEGER, closed_at TEXT DEFAULT '');
+      INSERT INTO trip_orders_new(id,trip_id,trip_courier_id,order_id,attempt_no,assigned_at,result_status,transferred_to_trip_courier_id,closed_at)
+        SELECT id,trip_id,COALESCE(trip_courier_id,(SELECT tc.id FROM trip_couriers tc JOIN trips t ON t.id=tc.trip_id WHERE tc.trip_id=trip_orders.trip_id AND tc.courier_user_id=t.courier_user_id ORDER BY tc.id LIMIT 1)),order_id,attempt_no,assigned_at,result_status,transferred_to_trip_courier_id,closed_at FROM trip_orders;
+      DROP TABLE trip_orders;
+      ALTER TABLE trip_orders_new RENAME TO trip_orders;
+      COMMIT; PRAGMA legacy_alter_table=OFF; PRAGMA foreign_keys=ON;`);
+  }
+}
+
 async function migratePg(query) {
   const q = query || pool.query.bind(pool);
   await q('ALTER TABLE areas ADD COLUMN IF NOT EXISTS default_cod_amount DOUBLE PRECISION DEFAULT 0');
@@ -251,8 +406,7 @@ async function migratePg(query) {
       THEN ROUND((COALESCE(frozen_courier_fee_base,0) + COALESCE(frozen_company_profit_base,0) - COALESCE(frozen_courier_fee_base,0) * COALESCE(multiplier,1))::numeric, 2)::double precision
       ELSE ROUND(COALESCE(frozen_company_profit_base,0)::numeric, 2)::double precision END
     WHERE frozen_courier_fee IS NULL`);
-  await q(CURRENT_TRIP_BACKFILL_SQL);
-  await q("ALTER TABLE trips ADD COLUMN IF NOT EXISTS external_ref TEXT DEFAULT ''");
+  await migrateAggregatePg(q);
   await q(CUSTODY_BACKFILL_SQL);
   await q(CUSTODY_SPLIT_SQL);
   const checks = await q("SELECT conname, pg_get_constraintdef(oid) def FROM pg_constraint WHERE conrelid='users'::regclass AND contype='c'");
@@ -275,9 +429,7 @@ function migrateSqlite() {
   if (!stmtCols.includes('payout_to_sender')) sqlite.exec('ALTER TABLE merchant_statements ADD COLUMN payout_to_sender REAL DEFAULT 0');
   sqlite.exec(FREEZE_BACKFILL_SQL);
   sqlite.exec(FREEZE_FINALS_BACKFILL_SQL);
-  sqlite.exec(CURRENT_TRIP_BACKFILL_SQL);
-  const tripCols = sqlite.prepare('PRAGMA table_info(trips)').all().map(c => c.name);
-  if (!tripCols.includes('external_ref')) sqlite.exec("ALTER TABLE trips ADD COLUMN external_ref TEXT DEFAULT ''");
+  migrateAggregateSqlite();
   sqlite.exec(CUSTODY_BACKFILL_SQL);
   sqlite.exec(CUSTODY_SPLIT_SQL);
   const usersSql = (sqlite.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='users'").get() || {}).sql || '';

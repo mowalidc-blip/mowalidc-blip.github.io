@@ -66,6 +66,7 @@ let importPreviewSeq = 0;
 let auditFetchSeq = 0;
 let managedTripId = null;
 let managedTripOrders = [];
+let managedTripSections = [];
 let readyOrders = [];
 let readySelected = new Set();
 let usersLoaded = false;
@@ -352,11 +353,13 @@ const IDB = {
   async remove(store, key) { const db = await this.open(); return new Promise((res, rej) => { const tx = db.transaction(store, 'readwrite'); tx.objectStore(store).delete(key); tx.oncomplete = res; tx.onerror = () => rej(tx.error); }); }
 };
 
-function newEvent(action, order, payload, tripId) {
+function newEvent(action, order, payload, tripId, tripCourierId) {
+  const link = order ? (order.current_trip || tripOf(order.id) || {}) : {};
   return {
     event_id: crypto.randomUUID(), action,
     order_id: order ? order.id : null,
-    trip_id: tripId || (order ? (tripOf(order.id) || {}).id || null : null),
+    trip_id: tripId || link.trip_id || link.id || (payload && payload.trip_id) || null,
+    trip_courier_id: tripCourierId || link.trip_courier_id || (payload && payload.trip_courier_id) || null,
     base_version: order ? (order.version || 1) : null,
     payload: payload || {}, client_created_at: new Date().toISOString()
   };
@@ -462,8 +465,10 @@ async function fetchOrdersPage(reset) {
   rebuildIndexes();
 }
 async function fetchTrips() {
-  const r = await ApiClient.get('/api/trips?limit=100');
+  const status = ($('#tripStatusFilter') && $('#tripStatusFilter').value) || '';
+  const r = await ApiClient.get('/api/trips?limit=100' + (status ? '&status=' + encodeURIComponent(status) : ''));
   S.trips = r.trips || [];
+  S.pending_custody = r.pending_custody || [];
   rebuildIndexes();
 }
 async function loadRouteData(route) {
@@ -647,15 +652,26 @@ function rebuildIndexes() {
   (S.trips || []).forEach(x => indexes.trips.set(Number(x.id), x));
   (S.orders || []).forEach(x => indexes.orders.set(Number(x.id), x));
   (S.trip_orders || []).forEach(link => {
+    if (link.result_status === 'transferred_out') return;
     indexes.attempts.set(Number(link.order_id), (indexes.attempts.get(Number(link.order_id)) || 0) + 1);
     const trip = indexes.trips.get(Number(link.trip_id));
-    if (trip) indexes.tripByOrder.set(Number(link.order_id), trip);
+    const section = trip && (trip.sections || []).find(s => Number(s.id) === Number(link.trip_courier_id));
+    indexes.tripByOrder.set(Number(link.order_id), {
+      id: Number(link.trip_id), trip_id: Number(link.trip_id), trip_courier_id: link.trip_courier_id || null,
+      trip_code: trip ? trip.trip_code || '' : '', title: trip ? trip.title || '' : '',
+      trip_status: trip ? trip.status : '', status: section ? section.status : (trip ? trip.status : ''),
+      section_status: section ? section.status : '', courier_user_id: section ? section.courier_user_id : null,
+      courier_name: section ? section.courier_name || '' : ''
+    });
   });
 }
 function merchantName(id) { const m = indexes.merchants.get(Number(id)); return m ? m.name : '—'; }
 function areaName(order) { return order && order.area ? order.area.name : '—'; }
 function areaById(id) { return indexes.areas.get(Number(id)) || null; }
 function tripOf(orderId) { return indexes.tripByOrder.get(Number(orderId)) || null; }
+function tripTitle(t) { return t ? ((t.trip_code ? t.trip_code + ' — ' : '') + (t.title || ('رحلة ' + t.id))) : '—'; }
+function sectionStatusLabel(s) { return TRIP_STATUSES[s] || s || '—'; }
+function tripSectionOf(trip, sectionId) { return trip ? (trip.sections || []).find(s => Number(s.id) === Number(sectionId)) || null : null; }
 function courierName(id) { const c = indexes.couriers.get(Number(id)); return c ? c.name : '—'; }
 function orderById(id) { return indexes.orders.get(Number(id)) || null; }
 function needsWarehouse(order) {
@@ -852,8 +868,10 @@ function renderEntryData() {
   preserveSelectValue($('#bulkCourier'), (S.couriers || []).map(c => '<option value="' + c.id + '">' + esc(c.name) + '</option>').join(''));
   preserveSelectValue($('#newTripCourier'), (S.couriers || []).map(c => '<option value="' + c.id + '">' + esc(c.name) + '</option>').join(''));
   const activeTrips = (S.trips || []).filter(t => t.status === 'active');
-  preserveSelectValue($('#bulkTrip'), '<option value="">رحلة جديدة للمندوب المختار</option>' + activeTrips.map(t => '<option value="' + t.id + '">إضافة لرحلة ' + t.id + ' — ' + esc(courierName(t.courier_user_id)) + '</option>').join(''));
-  preserveSelectValue($('#tripSelect'), (S.trips || []).map(t => '<option value="' + t.id + '">رحلة ' + t.id + ' — ' + esc(courierName(t.courier_user_id)) + ' — ' + esc(TRIP_STATUSES[t.status] || 'حالة غير معروفة') + (t.edited_after_close ? ' — معدّلة بعد الإغلاق' : '') + '</option>').join(''));
+  preserveSelectValue($('#bulkTrip'), '<option value="">رحلة مجمعة جديدة للمندوب المختار</option>' + activeTrips.map(t => '<option value="' + t.id + '">إضافة إلى ' + esc(tripTitle(t)) + '</option>').join(''));
+  preserveSelectValue($('#tripSelect'), (S.trips || []).map(t => '<option value="' + t.id + '">' + esc(tripTitle(t)) + ' — ' + esc(TRIP_STATUSES[t.status] || 'حالة غير معروفة') + ' — مقفول ' + Number(t.sections_closed || 0) + ' من ' + Number(t.sections_total || 0) + (t.pending_custody ? ' — عهد معلقة' : '') + '</option>').join(''));
+  const selected = selectedTrip();
+  preserveSelectValue($('#tripCourierSelect'), selected ? (selected.sections || []).map(s => '<option value="' + s.id + '">' + esc(s.courier_name || courierName(s.courier_user_id)) + ' — ' + esc(sectionStatusLabel(s.status)) + '</option>').join('') : '');
   const sf = $('#settingsForm');
   if (sf && S.settings) Object.keys(S.settings).forEach(k => { if (sf.elements[k] && document.activeElement !== sf.elements[k]) sf.elements[k].value = S.settings[k]; });
   preserveSelectValue($('#importTemplate'), '<option value="">مطابقة تلقائية</option>' + (S.import_templates || []).map(t => '<option value="' + t.id + '">' + esc(t.name) + (t.merchant_name ? ' — ' + esc(t.merchant_name) : '') + '</option>').join(''));
@@ -944,14 +962,14 @@ function renderOrders() {
       '<td data-label="المنطقة">' + esc(areaName(o)) + '</td>' +
       '<td data-label="قيمة التحصيل">' + moneyHtml(o.cod_amount) + '</td>' +
       '<td data-label="الحالة">' + statusBadge(o.status) + (o.custody_label ? '<br><small>' + esc(o.custody_label) + (o.custody_alert === 'stale_red' ? ' — راكدة أكثر من 48 ساعة' : o.custody_alert === 'stale_yellow' ? ' — راكدة أكثر من 24 ساعة' : o.custody_alert === 'return_overdue' ? ' — مرتجع متأخر عن 72 ساعة' : '') + '</small>' : '') + (o.postpone_count ? '<br><small>تأجيل ' + numHtml(o.postpone_count) + ' مرة</small>' : '') + (needWh ? '<br><small class="warn">بانتظار استلام المخزن</small>' : '') + (reasonText(o) ? '<br><small><strong>' + esc(reasonText(o)) + '</strong></small>' : '') + (o.incident_type ? '<br><small>على حساب: ' + esc(INCIDENT_BEARERS[o.incident_bearer] || o.incident_bearer || '') + (o.money && o.money.compensation ? ' — تعويض ' + moneyHtml(o.money.compensation) : '') + '</small>' : '') + (o.notes ? '<br><small>ملاحظات: ' + esc(o.notes) + '</small>' : '') + (o.order_photo_path ? '<br><a href="' + esc(o.order_photo_path) + '" target="_blank" rel="noopener">صورة الأوردر</a>' : '') + '</td>' +
-      '<td data-label="المحاولات والرحلة">' + numHtml(attempts) + (trip ? '<br><small>رحلة ' + numHtml(trip.id) + ' — ' + esc(TRIP_STATUSES[trip.status] || '') + (trip.courier_name ? ' — ' + esc(trip.courier_name) : '') + '</small>' : '<br><small>لا رحلة بعد</small>') + (o.delivery_channel === 'office' ? '<br><small>تسليم مكتبي</small>' : '') + '</td>' +
+      '<td data-label="المحاولات والرحلة">' + numHtml(attempts) + (trip ? '<br><small>' + esc(tripTitle(trip)) + (trip.courier_name ? ' — ' + esc(trip.courier_name) : '') + ' — ' + esc(sectionStatusLabel(trip.section_status || trip.status)) + '</small>' : '<br><small>لا رحلة بعد</small>') + (o.delivery_channel === 'office' ? '<br><small>تسليم مكتبي</small>' : '') + '</td>' +
       '<td data-label="صافي الراسل" class="' + (o.money && o.money.merchant_net < 0 ? 'neg' : '') + '">' + moneyHtml(o.money ? o.money.merchant_net : 0) + '</td>' +
       '<td data-label="إجراءات">' +
         (needWh && canReceiveWarehouse() ? '<button type="button" data-wh="' + o.id + '" data-ex="' + (o.is_exchange && ['delivered', 'partial'].includes(o.status) ? 1 : 0) + '">استلام بالمخزن</button>' : '') +
         (officeDeliverable ? '<button type="button" data-office-deliver="' + o.id + '">تسليم مكتبي</button>' : '') +
-        (S.user.role === 'manager' && trip && trip.status === 'closed' && !o.settled ? '<button type="button" data-editclosed="' + o.id + '" data-trip="' + trip.id + '">تعديل رحلة مقفولة</button>' : '') +
-        (!o.settled && !(trip && trip.status === 'closed') ? '<button type="button" data-edit-order="' + o.id + '">تعديل البيانات</button>' : '') +
-        (!o.settled && !(trip && trip.status === 'closed') && !['delivered', 'partial', 'lost', 'damaged'].includes(o.status) ? '<button type="button" data-incident-order="' + o.id + '">مفقود / تالف</button>' : '') +
+        (S.user.role === 'manager' && trip && (trip.section_status || trip.status) === 'closed' && !o.settled ? '<button type="button" data-editclosed="' + o.id + '" data-trip="' + trip.id + '" data-section="' + (trip.trip_courier_id || '') + '">تعديل قسم مقفول</button>' : '') +
+        (!o.settled && !(trip && (trip.section_status || trip.status) === 'closed') ? '<button type="button" data-edit-order="' + o.id + '">تعديل البيانات</button>' : '') +
+        (!o.settled && !(trip && (trip.section_status || trip.status) === 'closed') && !['delivered', 'partial', 'lost', 'damaged'].includes(o.status) ? '<button type="button" data-incident-order="' + o.id + '">مفقود / تالف</button>' : '') +
         (S.user.role === 'manager' && !o.settled && !o.statement_id && !o.incident_type && ['warehouse_ready', 'warehouse_postponed', 'warehouse_return_final'].includes(o.custody_status) ? '<button type="button" data-warehouse-incident="' + o.id + '">حادثة مخزنية</button>' : '') +
       '</td></tr>';
   }).join('');
@@ -969,7 +987,7 @@ function renderOrders() {
   $$('.ordCheck', table).forEach(c => c.onchange = () => { c.checked ? selectedOrders.add(Number(c.value)) : selectedOrders.delete(Number(c.value)); $('#selectedCount').textContent = selectedOrders.size ? 'المحدد للإسناد: ' + selectedOrders.size + ' شحنة' : 'لم تُحدد شحنات للإسناد.'; });
   $$('[data-wh]', table).forEach(b => b.onclick = () => confirmWarehouseReceipt(Number(b.dataset.wh), b.dataset.ex === '1', b));
   $$('[data-office-deliver]', table).forEach(b => b.onclick = () => officeDeliveryFlow(Number(b.dataset.officeDeliver), b));
-  $$('[data-editclosed]', table).forEach(b => b.onclick = () => editClosedTrip(Number(b.dataset.editclosed), Number(b.dataset.trip), b));
+  $$('[data-editclosed]', table).forEach(b => b.onclick = () => editClosedTrip(Number(b.dataset.editclosed), Number(b.dataset.trip), b, Number(b.dataset.section) || null));
   $$('[data-edit-order]', table).forEach(b => b.onclick = () => editOrderFlow(Number(b.dataset.editOrder), b));
   $$('[data-incident-order]', table).forEach(b => b.onclick = () => incidentFlow(Number(b.dataset.incidentOrder), b));
   $$('[data-warehouse-incident]', table).forEach(b => b.onclick = () => warehouseIncidentFlow(Number(b.dataset.warehouseIncident), b));
@@ -1077,18 +1095,18 @@ async function officeDeliveryFlow(orderId, btn) {
     }, { keepDisabledOnSuccess: true, loadingText: 'جاري التسليم…' });
   });
 }
-async function editClosedTrip(orderId, tripId, btn) {
+async function editClosedTrip(orderId, tripId, btn, tripCourierId) {
   const o = orderById(orderId);
   if (!o) return;
-  const body = '<p>تعديل الشحنة ' + codeHtml(o.code) + ' داخل رحلة مقفولة. سيظهر التعديل في سجل الرحلة ويُحسب فرق الخزنة.</p>' +
+  const body = '<p>تعديل الشحنة ' + codeHtml(o.code) + ' داخل قسم مندوب مقفول. سيظهر التعديل في سجل القسم ويُحسب فرق الخزنة.</p>' +
     '<label>سبب التعديل <input name="reason" required placeholder="سبب واضح للتعديل"></label>' +
     '<label>معامل أجرة المندوب <select name="multiplier"><option value="1">مرة واحدة</option><option value="1.5">مرة ونصف</option><option value="2">مرتين</option><option value="3">ثلاث مرات</option></select></label>' +
     '<label>زيادة المعامل على <select name="extra_bearer"><option value="sender">الراسل</option><option value="company">الشركة</option></select></label>';
   await showModal({ title: 'تعديل رحلة مقفولة', bodyHtml: body, confirmText: 'حفظ التعديل', validate: v => String(v.reason || '').trim() ? '' : 'سبب التعديل مطلوب.', onConfirm: async values => {
     if (!navigator.onLine || sessionExpired) throw new Error('تعديل الرحلة المقفولة يحتاج اتصالًا وجلسة نشطة.');
     await withButtonLock(btn, async () => {
-      const r = await ApiClient.post('/api/trips/' + tripId + '/edit-closed', { order_id: orderId, multiplier: Number(values.multiplier), extra_bearer: values.extra_bearer, reason: values.reason });
-      toast('تم تعديل الرحلة المقفولة. فرق الخزنة: ' + moneyText(r.treasury_diff));
+      const r = await ApiClient.post('/api/trips/' + tripId + '/edit-closed', { order_id: orderId, trip_courier_id: tripCourierId || undefined, multiplier: Number(values.multiplier), extra_bearer: values.extra_bearer, reason: values.reason });
+      toast('تم تعديل القسم المقفول. فرق الخزنة: ' + moneyText(r.treasury_diff));
       await load();
     }, { keepDisabledOnSuccess: true, loadingText: 'جاري حفظ التعديل…' });
   } });
@@ -1098,34 +1116,46 @@ function selectedTrip() {
   const id = Number(($('#tripSelect') || {}).value);
   return indexes.trips.get(id) || null;
 }
+function selectedTripCourier() {
+  const trip = selectedTrip();
+  const id = Number(($('#tripCourierSelect') || {}).value);
+  return trip ? tripSectionOf(trip, id) || (trip.sections || [])[0] || null : null;
+}
 function updateTripControls() {
   const trip = selectedTrip();
+  const section = selectedTripCourier();
   const closeBtn = $('#closeTrip');
   const cancelBtn = $('#cancelClose');
   const showBtn = $('#showClosing');
   const printBtn = $('#printTrip');
+  const aggregateBtn = $('#closeAggregateTrip');
   if (!closeBtn) return;
   const blocked = !navigator.onLine || sessionExpired;
-  const previewForTrip = lastPreview && trip && Number(lastPreview.trip.id) === Number(trip.id);
-  const hasBlockers = previewForTrip && ((lastPreview.blockers || []).length || (lastPreview.preview.parcelsMissing || []).length || (lastPreview.preview.pendingEvasions || []).length);
-  showBtn.disabled = !trip;
-  printBtn.disabled = !previewForTrip;
-  cancelBtn.disabled = !trip || trip.status !== 'awaiting_close' || blocked;
-  const emptyTrip = previewForTrip && !(lastPreview.preview.orders || []).length;
-  closeBtn.disabled = !trip || (trip.status !== 'awaiting_close' && !emptyTrip) || !previewForTrip || !!hasBlockers || blocked;
-  closeBtn.title = !trip ? 'اختر رحلة أولًا.' : trip.status === 'closed' ? 'الرحلة مقفولة نهائيًا.' : trip.status !== 'awaiting_close' && !emptyTrip ? 'الإغلاق النهائي بعد طلب المندوب للتقفيلة.' : !previewForTrip ? 'اعرض معاينة التقفيلة أولًا.' : hasBlockers ? 'توجد موانع قبل الإغلاق النهائي.' : blocked ? 'الإغلاق النهائي يحتاج اتصالًا وجلسة نشطة.' : '';
-  cancelBtn.title = trip && trip.status === 'closed' ? 'الرحلة مقفولة نهائيًا.' : '';
+  const previewForSection = lastPreview && trip && section && Number(lastPreview.trip.id) === Number(trip.id) && lastPreview.preview.trip_courier && Number(lastPreview.preview.trip_courier.id) === Number(section.id);
+  const hasBlockers = previewForSection && ((lastPreview.blockers || []).length || (lastPreview.preview.parcelsMissing || []).length || (lastPreview.preview.pendingEvasions || []).length);
+  showBtn.disabled = !trip || !section;
+  printBtn.disabled = !previewForSection;
+  cancelBtn.disabled = !section || section.status !== 'awaiting_close' || blocked;
+  const emptySection = previewForSection && !(lastPreview.preview.orders || []).length;
+  closeBtn.disabled = !section || (section.status !== 'awaiting_close' && !emptySection) || !previewForSection || !!hasBlockers || blocked;
+  closeBtn.title = !trip ? 'اختر رحلة أولًا.' : !section ? 'اختر قسم مندوب أولًا.' : section.status === 'closed' ? 'قسم المندوب مقفول نهائيًا.' : section.status !== 'awaiting_close' && !emptySection ? 'الإغلاق النهائي بعد طلب المندوب لتقفيلة قسمه.' : !previewForSection ? 'اعرض معاينة تقفيلة القسم أولًا.' : hasBlockers ? 'توجد موانع قبل إغلاق القسم.' : blocked ? 'الإغلاق النهائي يحتاج اتصالًا وجلسة نشطة.' : '';
+  cancelBtn.title = section && section.status === 'closed' ? 'قسم المندوب مقفول نهائيًا.' : '';
+  if (aggregateBtn) {
+    aggregateBtn.disabled = !trip || trip.status === 'closed' || blocked;
+    aggregateBtn.title = !trip ? 'اختر رحلة أولًا.' : trip.status === 'closed' ? 'الرحلة المجمعة مقفولة.' : blocked ? 'إغلاق الرحلة يحتاج اتصالًا وجلسة نشطة.' : '';
+  }
 }
 async function showClosing(btn) {
   const trip = selectedTrip();
-  if (!trip) return;
+  const section = selectedTripCourier();
+  if (!trip || !section) return;
   const run = async () => {
-    const r = await ApiClient.get('/api/trips/' + trip.id + '/closing-preview');
+    const r = await ApiClient.get('/api/trips/' + trip.id + '/closing-preview?trip_courier_id=' + section.id);
     lastPreview = r;
     const p = r.preview;
     $('#cashReceived').value = p.courierRemitToOffice;
     const blockers = (r.blockers || []).concat((p.parcelsMissing || []).length ? ['طرود غير مسجلة بالمخزن: ' + p.parcelsMissing.join('، ')] : []).concat((p.pendingEvasions || []).length ? ['طلبات تهرب بانتظار القرار: ' + p.pendingEvasions.join('، ')] : []);
-    $('#tripReport').innerHTML = '<p>رحلة ' + numHtml(r.trip.id) + ' — المندوب: ' + esc(courierName(r.trip.courier_user_id)) + ' — الحالة: ' + tripBadge(r.trip.status) + '</p>' +
+    $('#tripReport').innerHTML = '<p>' + esc(tripTitle(r.trip)) + ' — المندوب: ' + esc(p.trip_courier.courier_name || courierName(p.trip_courier.courier_user_id)) + ' — حالة القسم: ' + tripBadge(p.trip_courier.status) + ' — حالة الرحلة: ' + tripBadge(r.trip.status) + '</p>' +
       '<div class="report-grid">' +
       '<div>المحصل من العملاء<b>' + moneyHtml(p.cashCollected) + '</b></div>' +
       '<div>عمولات التسليم<b>' + moneyHtml(p.courier_breakdown ? p.courier_breakdown.delivery_commissions : p.courierDue) + '</b></div>' +
@@ -1137,10 +1167,10 @@ async function showClosing(btn) {
       '<div>مكسب الشركة<b>' + moneyHtml(p.companyEarned) + '</b></div>' +
       '<div>عمولات معلقة<b>' + moneyHtml(p.courierPending || 0) + '</b></div></div>' +
       (blockers.length ? '<p class="warn">موانع الإغلاق: ' + esc(blockers.join('؛ ')) + '</p>' : '<p>لا توجد موانع ظاهرة قبل الإغلاق النهائي.</p>') +
-      ((p.orders || []).length ? '<h4>شحنات الرحلة (' + numHtml(p.orders.length) + ')</h4><div class="table-wrap"><table class="responsive-table"><thead><tr><th>الكود</th><th>العميل</th><th>الحالة</th><th>قيمة التحصيل</th><th>المحصل</th><th>عمولة المندوب</th><th>صافي الراسل</th></tr></thead><tbody>' +
+      ((p.orders || []).length ? '<h4>شحنات قسم المندوب (' + numHtml(p.orders.length) + ')</h4><div class="table-wrap"><table class="responsive-table"><thead><tr><th>الكود</th><th>العميل</th><th>الحالة</th><th>قيمة التحصيل</th><th>المحصل</th><th>عمولة المندوب</th><th>صافي الراسل</th></tr></thead><tbody>' +
         p.orders.map(o => '<tr><td data-label="الكود">' + codeHtml(o.code) + '</td><td data-label="العميل">' + esc(o.customer_name) + '</td><td data-label="الحالة">' + statusBadge(o.status) + '</td><td data-label="قيمة التحصيل">' + moneyHtml(o.money ? o.money.cod_amount : o.cod_amount) + '</td><td data-label="المحصل">' + moneyHtml(o.money ? o.money.actual_collected_amount : 0) + '</td><td data-label="عمولة المندوب">' + moneyHtml(o.money ? o.money.courier_due : 0) + '</td><td data-label="صافي الراسل" class="' + (o.money && o.money.merchant_net < 0 ? 'neg' : '') + '">' + moneyHtml(o.money ? o.money.merchant_net : 0) + '</td></tr>').join('') + '</tbody></table></div>' : '<p class="muted">لا شحنات في هذه الرحلة.</p>') +
-      (r.trip.edited_after_close ? '<p class="warn">عُدّلت هذه الرحلة بعد الإغلاق ' + numHtml(r.trip.edit_count || 0) + ' مرة. آخر تعديل بواسطة ' + esc(r.trip.last_edited_by || '') + ' في ' + esc(fmtDate(r.trip.last_edited_at)) + (r.trip.last_edit_reason ? ' — السبب: ' + esc(r.trip.last_edit_reason) : '') + '</p>' : '') +
-      (r.trip.status === 'closed' ? '<p>أُغلقت بواسطة ' + esc(r.trip.closed_by || '') + ' في ' + esc(fmtDate(r.trip.closed_at)) + ' — المستلم فعليًا: ' + moneyHtml(r.trip.cash_received || 0) + '</p>' : '');
+      (p.trip_courier.edited_after_close ? '<p class="warn">عُدّل قسم هذا المندوب بعد الإغلاق ' + numHtml(p.trip_courier.edit_count || 0) + ' مرة. آخر تعديل بواسطة ' + esc(p.trip_courier.last_edited_by || '') + ' في ' + esc(fmtDate(p.trip_courier.last_edited_at)) + (p.trip_courier.last_edit_reason ? ' — السبب: ' + esc(p.trip_courier.last_edit_reason) : '') + '</p>' : '') +
+      (p.trip_courier.status === 'closed' ? '<p>أُغلق القسم بواسطة ' + esc(p.trip_courier.closed_by || '') + ' في ' + esc(fmtDate(p.trip_courier.closed_at)) + ' — المستلم فعليًا: ' + moneyHtml(p.trip_courier.cash_received || 0) + '</p>' : '');
     updateTripControls();
   };
   try { if (btn) await withButtonLock(btn, run, { loadingText: 'جاري تجهيز المعاينة…' }); else await run(); }
@@ -1148,26 +1178,27 @@ async function showClosing(btn) {
 }
 async function closeTripFlow() {
   const trip = selectedTrip();
+  const section = selectedTripCourier();
   const btn = $('#closeTrip');
-  if (!trip || !lastPreview || Number(lastPreview.trip.id) !== Number(trip.id)) return toast('اعرض معاينة التقفيلة أولًا.', true);
+  if (!trip || !section || !lastPreview || Number(lastPreview.trip.id) !== Number(trip.id) || !lastPreview.preview.trip_courier || Number(lastPreview.preview.trip_courier.id) !== Number(section.id)) return toast('اعرض معاينة تقفيلة قسم المندوب أولًا.', true);
   if (!navigator.onLine || sessionExpired) return toast('الإغلاق النهائي يحتاج اتصالًا وجلسة نشطة.', true);
   const p = lastPreview.preview;
   const cash = numVal($('#cashReceived').value);
   const shortage = Math.round((p.courierRemitToOffice - cash) * 100) / 100;
-  const body = '<p>سيُغلق حساب الرحلة ' + numHtml(trip.id) + ' نهائيًا للمندوب ' + esc(courierName(trip.courier_user_id)) + '.</p>' +
+  const body = '<p>سيُغلق قسم المندوب ' + esc(section.courier_name || courierName(section.courier_user_id)) + ' نهائيًا داخل ' + esc(tripTitle(trip)) + '، دون انتظار بقية المناديب.</p>' +
     '<div class="confirm-amount">المطلوب توريده: ' + moneyHtml(p.courierRemitToOffice) + '</div>' +
     '<p>الكاش المستلم فعليًا: ' + moneyHtml(cash) + '</p>' +
     (shortage > 0 ? '<p class="warn">يوجد عجز كاش: ' + moneyHtml(shortage) + '</p>' : shortage < 0 ? '<p>توجد زيادة كاش: ' + moneyHtml(Math.abs(shortage)) + '</p>' : '<p>الكاش مطابق للمطلوب توريده.</p>');
   await confirmAction('تأكيد الإغلاق النهائي', body, 'إغلاق نهائي', async () => {
     await withButtonLock(btn, async () => {
       try {
-        const r = await ApiClient.post('/api/trips/' + trip.id + '/confirm-close', { cash_received: cash });
-        toast('أُغلقت الرحلة نهائيًا.' + (r.cash_shortage ? ' عجز الكاش المسجل: ' + moneyText(r.cash_shortage) : ''));
+        const r = await ApiClient.post('/api/trips/' + trip.id + '/confirm-close', { trip_courier_id: section.id, cash_received: cash });
+        toast('أُغلق قسم المندوب نهائيًا.' + (r.cash_shortage ? ' عجز الكاش المسجل: ' + moneyText(r.cash_shortage) : ''));
       } catch (e) {
         if (e.status !== 502) throw e;
         await confirmAction('تقفيلة اضطرارية دون اتصال بالسحابة', '<p>' + esc(e.message) + '</p><p>التقفيلة الاضطرارية تُغلق الرحلة محليًا، وأي حركة مندوب متأخرة تصل بعد عودة الاتصال تتحول إلى استثناء مزامنة لمراجعة المكتب.</p>', 'تنفيذ التقفيلة الاضطرارية', async () => {
-          const r2 = await ApiClient.post('/api/trips/' + trip.id + '/confirm-close', { cash_received: cash, emergency_offline: true });
-          toast('أُغلقت الرحلة بتقفيلة اضطرارية.' + (r2.cash_shortage ? ' عجز الكاش المسجل: ' + moneyText(r2.cash_shortage) : ''));
+          const r2 = await ApiClient.post('/api/trips/' + trip.id + '/confirm-close', { trip_courier_id: section.id, cash_received: cash, emergency_offline: true });
+          toast('أُغلق قسم المندوب بتقفيلة اضطرارية.' + (r2.cash_shortage ? ' عجز الكاش المسجل: ' + moneyText(r2.cash_shortage) : ''));
         }, { danger: true });
       }
       await load();
@@ -1177,14 +1208,42 @@ async function closeTripFlow() {
 }
 async function cancelCloseFlow() {
   const trip = selectedTrip();
+  const section = selectedTripCourier();
   const btn = $('#cancelClose');
-  if (!trip) return;
-  await confirmAction('إلغاء طلب التقفيلة', '<p>سيعود المندوب لتسجيل حالات الرحلة ' + numHtml(trip.id) + '، ولن تُجرى أي تسوية مالية.</p>', 'إلغاء طلب التقفيلة', async () => {
+  if (!trip || !section) return;
+  await confirmAction('إلغاء طلب التقفيلة', '<p>سيعود المندوب ' + esc(section.courier_name || courierName(section.courier_user_id)) + ' لتسجيل حالات قسمه في ' + esc(tripTitle(trip)) + '، ولن تُجرى أي تسوية مالية.</p>', 'إلغاء طلب التقفيلة', async () => {
     await withButtonLock(btn, async () => {
-      await ApiClient.post('/api/trips/' + trip.id + '/cancel-close-request');
-      toast('أُلغي طلب التقفيلة وعادت الرحلة نشطة.');
+      await ApiClient.post('/api/trips/' + trip.id + '/cancel-close-request', { trip_courier_id: section.id });
+      toast('أُلغي طلب التقفيلة وعاد قسم المندوب نشطًا.');
       await load();
     }, { keepDisabledOnSuccess: true, loadingText: 'جاري الإلغاء…' });
+  });
+}
+
+async function closeAggregateFlow() {
+  const trip = selectedTrip();
+  const btn = $('#closeAggregateTrip');
+  if (!trip) return;
+  const open = (trip.sections || []).filter(s => s.status !== 'closed');
+  if (!open.length) {
+    await confirmAction('إغلاق الرحلة المجمعة', '<p>كل أقسام المناديب في ' + esc(tripTitle(trip)) + ' مقفولة. سيُغلق تجميع الرحلة.</p>', 'إغلاق الرحلة', async () => {
+      await withButtonLock(btn, async () => { await ApiClient.post('/api/trips/' + trip.id + '/close', {}); toast('أُغلقت الرحلة المجمعة.'); await load(); }, { keepDisabledOnSuccess: true, loadingText: 'جاري إغلاق الرحلة…' });
+    });
+    return;
+  }
+  if (S.user.role !== 'manager') return toast('توجد أقسام مناديب لم تُقفل؛ الإغلاق الاستثنائي للمدير فقط مع سبب.', true);
+  await showModal({
+    title: 'إغلاق استثنائي للرحلة المجمعة',
+    bodyHtml: '<p>توجد عهد مفتوحة للمناديب: ' + esc(open.map(s => s.courier_name || courierName(s.courier_user_id)).join('، ')) + '. ستُغلق الرحلة المجمعة وتبقى أقسامهم في قائمة العهد المعلقة، ويُمنعون من إسناد جديد حتى يقفلوا.</p><label>سبب الإغلاق الاستثنائي <input name="exception_reason" required></label>',
+    confirmText: 'إغلاق استثنائي',
+    validate: v => String(v.exception_reason || '').trim() ? '' : 'سبب الإغلاق الاستثنائي مطلوب.',
+    onConfirm: async values => {
+      await withButtonLock(btn, async () => {
+        await ApiClient.post('/api/trips/' + trip.id + '/close', { exception_reason: values.exception_reason });
+        toast('أُغلقت الرحلة استثنائيًا وبقيت العهد المفتوحة معلقة.');
+        await load();
+      }, { keepDisabledOnSuccess: true, loadingText: 'جاري الإغلاق الاستثنائي…' });
+    }
   });
 }
 
@@ -1192,19 +1251,29 @@ async function cancelCloseFlow() {
 function renderTrips() {
   const table = $('#tripsTable');
   if (!table || !S || !['manager', 'office'].includes(S.user.role)) return;
+  const pendingBox = $('#pendingCustodyBox');
+  const pending = S.pending_custody || [];
+  if (pendingBox) {
+    pendingBox.innerHTML = pending.length ? '<div class="warn"><strong>عهد معلقة:</strong> ' + pending.map(s => esc((s.trip_title || ('رحلة ' + s.trip_id)) + ' — ' + (s.courier_name || courierName(s.courier_user_id)))).join('؛ ') + '. هؤلاء المناديب ممنوعون من إسناد جديد حتى يقفلوا أقسامهم.</div>' : '';
+  }
   const trips = S.trips || [];
-  const head = '<thead><tr><th>الرحلة</th><th>المندوب</th><th>الحالة</th><th>الشحنات</th><th>تاريخ الفتح</th><th>إجراءات</th></tr></thead>';
+  const head = '<thead><tr><th>الرحلة المجمعة</th><th>أقسام المناديب</th><th>التقدم</th><th>الشحنات</th><th>الإجماليات</th><th>تاريخ الرحلة</th><th>إجراءات</th></tr></thead>';
   const guard = listGuardHtml('trips', 'جاري تحميل الرحلات…', 'تعذر تحميل الرحلات');
-  const body = guard ? '<tr><td colspan="6">' + guard + '</td></tr>' : trips.map(t => '<tr>' +
-    '<td data-label="الرحلة">رحلة ' + numHtml(t.id) + (t.edited_after_close ? '<br><small class="warn">معدّلة بعد الإغلاق</small>' : '') + '</td>' +
-    '<td data-label="المندوب">' + esc(t.courier_name || courierName(t.courier_user_id)) + '</td>' +
-    '<td data-label="الحالة">' + tripBadge(t.status) + '</td>' +
-    '<td data-label="الشحنات">' + numHtml(t.orders_count || 0) + '</td>' +
-    '<td data-label="تاريخ الفتح">' + esc(fmtDate(t.created_at)) + '</td>' +
-    '<td data-label="إجراءات"><button type="button" data-manage-trip="' + t.id + '">إدارة الشحنات</button> <button type="button" data-preview-trip="' + t.id + '">معاينة التقفيلة</button></td></tr>').join('');
-  table.innerHTML = head + '<tbody>' + (body || '<tr><td colspan="6">' + emptyState('لا توجد رحلات بعد', 'افتح أول رحلة من بطاقة فتح رحلة جديدة بالأعلى.') + '</td></tr>') + '</tbody>';
+  const body = guard ? '<tr><td colspan="7">' + guard + '</td></tr>' : trips.map(t => {
+    const sections = t.sections || [];
+    const totals = t.totals || {};
+    return '<tr>' +
+      '<td data-label="الرحلة المجمعة">' + esc(tripTitle(t)) + '<br>' + tripBadge(t.status) + (t.pending_custody ? '<br><small class="warn">بها عهد معلقة</small>' : '') + (t.close_exception_reason ? '<br><small>سبب الإغلاق الاستثنائي: ' + esc(t.close_exception_reason) + '</small>' : '') + '</td>' +
+      '<td data-label="أقسام المناديب">' + (sections.length ? sections.map(s => esc(s.courier_name || courierName(s.courier_user_id)) + ' — ' + esc(sectionStatusLabel(s.status)) + (s.edited_after_close ? ' — معدّل بعد الإغلاق' : '')).join('<br>') : '<small>لا أقسام بعد</small>') + '</td>' +
+      '<td data-label="التقدم">مقفول ' + numHtml(t.sections_closed || 0) + ' من ' + numHtml(t.sections_total || 0) + '</td>' +
+      '<td data-label="الشحنات">' + numHtml(t.orders_count || 0) + '</td>' +
+      '<td data-label="الإجماليات">المحصل: ' + moneyHtml(totals.cash_collected || 0) + '<br>المطلوب توريده: ' + moneyHtml(totals.courier_remit_to_office || 0) + '<br>مكسب الشركة: ' + moneyHtml(totals.company_earned || 0) + '</td>' +
+      '<td data-label="تاريخ الرحلة">' + esc(t.trip_date || fmtDate(t.created_at)) + '</td>' +
+      '<td data-label="إجراءات"><button type="button" data-manage-trip="' + t.id + '">إدارة الشحنات</button> <button type="button" data-preview-trip="' + t.id + '">معاينة تقفيلة قسم</button></td></tr>';
+  }).join('');
+  table.innerHTML = head + '<tbody>' + (body || '<tr><td colspan="7">' + emptyState('لا توجد رحلات مطابقة', 'افتح أول رحلة مجمعة من البطاقة بالأعلى أو غيّر فلتر العرض.') + '</td></tr>') + '</tbody>';
   $$('[data-manage-trip]', table).forEach(b => b.onclick = () => manageTrip(Number(b.dataset.manageTrip)));
-  $$('[data-preview-trip]', table).forEach(b => b.onclick = () => { $('#tripSelect').value = b.dataset.previewTrip; lastPreview = null; showClosing($('#showClosing')); });
+  $$('[data-preview-trip]', table).forEach(b => b.onclick = () => { $('#tripSelect').value = b.dataset.previewTrip; renderEntryData(); lastPreview = null; showClosing($('#showClosing')); });
 }
 async function fetchManagedTrip(tripId) {
   const [tripRes, readyRes, postponedRes] = await Promise.all([
@@ -1213,6 +1282,7 @@ async function fetchManagedTrip(tripId) {
     ApiClient.get('/api/orders?custody_status=warehouse_postponed&limit=100')
   ]);
   managedTripOrders = tripRes.orders || [];
+  managedTripSections = tripRes.sections || [];
   readyOrders = (readyRes.orders || []).concat(postponedRes.orders || []);
 }
 async function manageTrip(tripId) {
@@ -1234,14 +1304,30 @@ function renderTripManage() {
   const mGuard = listGuardHtml('managedTrip', 'جاري تحميل شحنات الرحلة…', 'تعذر تحميل شحنات الرحلة');
   if (mGuard) { box.innerHTML = mGuard; return; }
   const active = trip.status === 'active';
-  const ordersHtml = managedTripOrders.length ? '<div class="table-wrap"><table class="responsive-table"><thead><tr><th>الكود</th><th>العميل</th><th>قيمة التحصيل</th><th>الحالة</th><th>إجراء</th></tr></thead><tbody>' +
-    managedTripOrders.map(o => '<tr><td data-label="الكود">' + codeHtml(o.code) + '</td><td data-label="العميل">' + esc(o.customer_name) + '<br>' + phoneHtml(o.phone) + '</td><td data-label="قيمة التحصيل">' + moneyHtml(o.cod_amount) + '</td><td data-label="الحالة">' + statusBadge(o.status) + '</td><td data-label="إجراء">' + (active && o.status === 'withCourier' ? '<button type="button" data-unassign="' + o.id + '">سحب الإسناد</button>' : '<small class="muted">' + (active ? 'نفّذت حركة؛ لا تُسحب' : 'الرحلة ليست نشطة') + '</small>') + '</td></tr>').join('') + '</tbody></table></div>'
+  const sections = managedTripSections.length ? managedTripSections : (trip.sections || []);
+  const sectionsHtml = '<h4>أقسام المناديب</h4>' + (sections.length ? '<div class="table-wrap"><table class="responsive-table"><thead><tr><th>المندوب</th><th>الحالة</th><th>الشحنات</th><th>تقفيلة مستقلة</th></tr></thead><tbody>' +
+    sections.map(s => '<tr><td data-label="المندوب">' + esc(s.courier_name || courierName(s.courier_user_id)) + '</td><td data-label="الحالة">' + tripBadge(s.status) + (s.edited_after_close ? '<br><small class="warn">معدّل بعد الإغلاق</small>' : '') + '</td><td data-label="الشحنات">' + numHtml(managedTripOrders.filter(o => Number(o.current_trip_courier_id || (o.current_trip && o.current_trip.trip_courier_id) || (o.last_trip && o.last_trip.trip_courier_id)) === Number(s.id)).length) + '</td><td data-label="تقفيلة مستقلة"><button type="button" data-preview-section="' + s.id + '">معاينة تقفيلة هذا المندوب</button></td></tr>').join('') + '</tbody></table></div>' : emptyState('لا أقسام مناديب بعد', 'سيُنشأ قسم المندوب تلقائيًا عند إسناد أول شحنة إليه داخل هذه الرحلة.'));
+  const ordersHtml = managedTripOrders.length ? '<div class="table-wrap"><table class="responsive-table"><thead><tr><th>الكود</th><th>العميل</th><th>المندوب</th><th>قيمة التحصيل</th><th>الحالة</th><th>إجراء</th></tr></thead><tbody>' +
+    managedTripOrders.map(o => {
+      const link = o.current_trip || o.last_trip || {};
+      const section = sections.find(s => Number(s.id) === Number(o.current_trip_courier_id || link.trip_courier_id));
+      const sectionActive = section && section.status === 'active';
+      const transferable = active && sectionActive && ['withCourier', 'postponed', 'returned', 'cancelled', 'evasion'].includes(o.status);
+      return '<tr><td data-label="الكود">' + codeHtml(o.code) + '</td><td data-label="العميل">' + esc(o.customer_name) + '<br>' + phoneHtml(o.phone) + '</td><td data-label="المندوب">' + esc(link.courier_name || (section ? section.courier_name : '') || '—') + '</td><td data-label="قيمة التحصيل">' + moneyHtml(o.cod_amount) + '</td><td data-label="الحالة">' + statusBadge(o.status) + '</td><td data-label="إجراء">' +
+        (active && sectionActive && o.status === 'withCourier' ? '<button type="button" data-unassign="' + o.id + '">سحب الإسناد</button>' : '') +
+        (transferable ? '<button type="button" data-transfer="' + o.id + '">نقل عهدة</button>' : '') +
+        (!transferable && !(active && sectionActive && o.status === 'withCourier') ? '<small class="muted">' + (active ? 'لا إجراء متاح الآن' : 'الرحلة ليست نشطة') + '</small>' : '') +
+        '</td></tr>';
+    }).join('') + '</tbody></table></div>'
     : emptyState('الرحلة فارغة', 'أضف شحنات جاهزة بالمخزن من القائمة التالية.');
-  const readyHtml = active ? (readyOrders.length ? '<h4>شحنات جاهزة بالمخزن للإضافة</h4><div class="table-wrap"><table class="responsive-table"><thead><tr><th>تحديد</th><th>الكود</th><th>الراسل</th><th>العميل</th><th>قيمة التحصيل</th><th>العهدة</th></tr></thead><tbody>' +
-    readyOrders.map(o => '<tr><td data-label="تحديد"><input type="checkbox" class="readyCheck" value="' + o.id + '" ' + (readySelected.has(Number(o.id)) ? 'checked' : '') + ' aria-label="تحديد الشحنة ' + esc(o.code) + '"></td><td data-label="الكود">' + codeHtml(o.code) + '</td><td data-label="الراسل">' + esc(merchantName(o.merchant_id)) + '</td><td data-label="العميل">' + esc(o.customer_name) + '</td><td data-label="قيمة التحصيل">' + moneyHtml(o.cod_amount) + '</td><td data-label="العهدة">' + esc(o.custody_label || '') + '</td></tr>').join('') + '</tbody></table></div><button type="button" id="addReadyToTrip" class="primary">إضافة المحدد لهذه الرحلة</button>'
-    : emptyState('لا شحنات جاهزة بالمخزن', 'تظهر الشحنات هنا بعد استلامها بالمخزن من الرواسل.')) : '<p class="muted">إضافة الشحنات وسحب الإسناد للرحلات النشطة فقط.</p>';
-  box.innerHTML = '<p>رحلة ' + numHtml(trip.id) + ' — المندوب: ' + esc(trip.courier_name || courierName(trip.courier_user_id)) + ' — ' + tripBadge(trip.status) + ' — شحناتها: ' + numHtml(managedTripOrders.length) + '</p>' + ordersHtml + readyHtml;
+  const courierOpts = (S.couriers || []).map(c => '<option value="' + c.id + '">' + esc(c.name) + '</option>').join('');
+  const readyHtml = active ? (readyOrders.length ? '<h4>شحنات جاهزة بالمخزن للإضافة</h4><label>المندوب المستلم داخل الرحلة <select id="managedTripCourier">' + courierOpts + '</select></label><div class="table-wrap"><table class="responsive-table"><thead><tr><th>تحديد</th><th>الكود</th><th>الراسل</th><th>العميل</th><th>قيمة التحصيل</th><th>العهدة</th></tr></thead><tbody>' +
+    readyOrders.map(o => '<tr><td data-label="تحديد"><input type="checkbox" class="readyCheck" value="' + o.id + '" ' + (readySelected.has(Number(o.id)) ? 'checked' : '') + ' aria-label="تحديد الشحنة ' + esc(o.code) + '"></td><td data-label="الكود">' + codeHtml(o.code) + '</td><td data-label="الراسل">' + esc(merchantName(o.merchant_id)) + '</td><td data-label="العميل">' + esc(o.customer_name) + '</td><td data-label="قيمة التحصيل">' + moneyHtml(o.cod_amount) + '</td><td data-label="العهدة">' + esc(o.custody_label || '') + '</td></tr>').join('') + '</tbody></table></div><button type="button" id="addReadyToTrip" class="primary">إضافة المحدد لقسم المندوب</button>'
+    : emptyState('لا شحنات جاهزة بالمخزن', 'تظهر الشحنات هنا بعد استلامها بالمخزن من الرواسل.')) : '<p class="muted">إضافة الشحنات وسحب الإسناد ونقل العهدة للرحلات المجمعة النشطة فقط.</p>';
+  box.innerHTML = '<p>' + esc(tripTitle(trip)) + ' — ' + tripBadge(trip.status) + ' — شحناتها: ' + numHtml(managedTripOrders.length) + ' — مقفول ' + numHtml(trip.sections_closed || sections.filter(s => s.status === 'closed').length) + ' من ' + numHtml(trip.sections_total || sections.length) + '</p>' + sectionsHtml + ordersHtml + readyHtml;
   $$('[data-unassign]', box).forEach(b => b.onclick = () => unassignFlow(Number(b.dataset.unassign), b));
+  $$('[data-transfer]', box).forEach(b => b.onclick = () => transferCustodyFlow(Number(b.dataset.transfer), b));
+  $$('[data-preview-section]', box).forEach(b => b.onclick = () => { $('#tripSelect').value = trip.id; renderEntryData(); $('#tripCourierSelect').value = b.dataset.previewSection; lastPreview = null; showClosing($('#showClosing')); });
   $$('.readyCheck', box).forEach(c => c.onchange = () => { c.checked ? readySelected.add(Number(c.value)) : readySelected.delete(Number(c.value)); });
   const addBtn = $('#addReadyToTrip');
   if (addBtn) addBtn.onclick = () => addReadyFlow(addBtn);
@@ -1252,13 +1338,35 @@ async function addReadyFlow(btn) {
   if (!ids.length) return toast('حدّد شحنة جاهزة واحدة على الأقل.', true);
   try {
     await withButtonLock(btn, async () => {
-      const r = await ApiClient.post('/api/trips/' + managedTripId + '/assign', { order_ids: ids });
+      const courierId = Number(($('#managedTripCourier') || {}).value) || null;
+      if (!courierId) throw new Error('اختر المندوب المستلم داخل الرحلة.');
+      const r = await ApiClient.post('/api/trips/' + managedTripId + '/assign', { order_ids: ids, courier_user_id: courierId });
       readySelected.clear();
-      toast('أُضيفت ' + r.assigned + ' شحنة للرحلة.' + rejectedText(r.rejected));
+      toast('أُضيفت ' + r.assigned + ' شحنة لقسم المندوب.' + rejectedText(r.rejected));
       await load();
       await manageTrip(managedTripId);
     }, { loadingText: 'جاري الإضافة…' });
   } catch (e) { toast(e.message, true); }
+}
+async function transferCustodyFlow(orderId, btn) {
+  const o = managedTripOrders.find(x => Number(x.id) === Number(orderId));
+  if (!o) return;
+  const currentCourierId = Number(o.current_trip && o.current_trip.courier_user_id || 0);
+  const opts = (S.couriers || []).filter(c => Number(c.id) !== currentCourierId).map(c => '<option value="' + c.id + '">' + esc(c.name) + '</option>').join('');
+  if (!opts) return toast('لا يوجد مندوب آخر لنقل العهدة إليه.', true);
+  await showModal({
+    title: 'نقل عهدة شحنة',
+    bodyHtml: '<p>ستنتقل عهدة الشحنة ' + codeHtml(o.code) + ' داخل نفس الرحلة المجمعة إلى مندوب آخر، وتصبح مسؤولية الكاش والمرتجع عليه وحده.</p><label>المندوب المستلم <select name="to_courier_user_id">' + opts + '</select></label><label>ملاحظة النقل <input name="note" placeholder="سبب النقل (اختياري)"></label>',
+    confirmText: 'نقل العهدة',
+    onConfirm: async values => {
+      await withButtonLock(btn, async () => {
+        await ApiClient.post('/api/orders/' + orderId + '/transfer-custody', { to_courier_user_id: Number(values.to_courier_user_id), note: values.note || '' });
+        toast('نُقلت عهدة الشحنة للمندوب المستلم.');
+        await load();
+        await manageTrip(managedTripId);
+      }, { keepDisabledOnSuccess: true, loadingText: 'جاري نقل العهدة…' });
+    }
+  });
 }
 async function unassignFlow(orderId, btn) {
   const o = managedTripOrders.find(x => Number(x.id) === Number(orderId));
@@ -1276,12 +1384,11 @@ function rejectedText(rejected) {
   return ' رُفضت ' + rejected.length + ': ' + rejected.slice(0, 3).map(x => (x.code || x.id) + ' — ' + x.reason).join('؛ ') + (rejected.length > 3 ? '…' : '');
 }
 async function createTripFlow(btn) {
-  const courierId = Number($('#newTripCourier').value);
-  if (!courierId) return toast('اختر مندوبًا أولًا.', true);
+  const courierId = Number($('#newTripCourier').value) || null;
   try {
     await withButtonLock(btn, async () => {
-      const r = await ApiClient.post('/api/trips', { courier_user_id: courierId, order_ids: [] });
-      toast('فُتحت رحلة ' + r.id + ' للمندوب. أضف الشحنات الجاهزة من إدارة الرحلة.');
+      const r = await ApiClient.post('/api/trips', { title: ($('#newTripTitle') || {}).value || '', trip_date: ($('#newTripDate') || {}).value || '', courier_user_id: courierId, order_ids: [] });
+      toast('فُتحت الرحلة المجمعة ' + r.id + '. أضف الشحنات الجاهزة من إدارة الرحلة مع اختيار المندوب.');
       await load();
       await manageTrip(r.id);
     }, { loadingText: 'جاري فتح الرحلة…' });
@@ -1655,17 +1762,17 @@ async function evDecisionFlow(id, decision, btn) {
 
 function courierTrip() {
   if (!S) return null;
-  return (S.trips || []).find(t => t.status === 'active' || t.status === 'awaiting_close') || (S.trips || [])[0] || null;
+  return (S.trips || []).find(t => (t.section_status || t.status) === 'active' || (t.section_status || t.status) === 'awaiting_close') || (S.trips || [])[0] || null;
 }
 function courierTripOrders(trip) {
   if (!trip) return [];
   const byId = new Map((S.orders || []).map(o => [Number(o.id), o]));
   // ترتيب الإسناد الحالي هو ذيل القائمة؛ الترتيب اليدوي المحفوظ لا يُمسح عند وصول شحنات جديدة.
   const assignmentIds = (S.trip_orders || [])
-    .filter(t => Number(t.trip_id) === Number(trip.id))
+    .filter(t => trip.trip_courier_id ? Number(t.trip_courier_id) === Number(trip.trip_courier_id) : Number(t.trip_id) === Number(trip.id))
     .slice().sort((a, b) => Number(a.id) - Number(b.id))
     .map(t => Number(t.order_id)).filter(id => byId.has(id));
-  const saved = courierRouteOrder[String(trip.id)] || [];
+  const saved = courierRouteOrder[String(trip.trip_courier_id || trip.id)] || courierRouteOrder[String(trip.id)] || [];
   const merged = window.ShippingCalc && window.ShippingCalc.mergeCourierRouteOrder
     ? window.ShippingCalc.mergeCourierRouteOrder(saved, assignmentIds)
     : assignmentIds;
@@ -1681,7 +1788,7 @@ function courierDone(order) {
 function renderCourier() {
   const box = $('#courierOrders');
   if (!box || !S || S.user.role !== 'courier') return;
-  const tripGroups = (S.courierTrips && S.courierTrips.length ? S.courierTrips.map(g => g.trip) : (S.trips || [])).filter(t => t.status === 'active' || t.status === 'awaiting_close');
+  const tripGroups = (S.courierTrips && S.courierTrips.length ? S.courierTrips.map(g => g.trip) : (S.trips || [])).filter(t => (t.section_status || t.status) === 'active' || (t.section_status || t.status) === 'awaiting_close');
   const filter = $('#courierFilter').value || 'remaining';
   let totalOrders = 0, totalDone = 0, totalCollected = 0, totalRemainingCod = 0;
   const sections = tripGroups.map(trip => {
@@ -1699,7 +1806,7 @@ function renderCourier() {
         '<p>الهاتف: ' + phoneHtml(o.phone) + '</p><p>المطلوب تحصيله: <strong>' + moneyHtml(o.cod_amount) + '</strong></p>' +
         contactLinks(o, { className: 'courier-contact' }) +
         '<div class="route-actions"><button type="button" data-route-up="' + o.id + '" data-trip="' + trip.id + '" ' + (idx <= 0 ? 'disabled' : '') + '>أعلى في المسار</button><button type="button" data-route-down="' + o.id + '" data-trip="' + trip.id + '" ' + (idx >= orders.length - 1 ? 'disabled' : '') + '>أسفل في المسار</button></div>' +
-        (trip.status === 'active' && !recorded ? '<div class="courier-actions">' +
+        ((trip.section_status || trip.status) === 'active' && !recorded ? '<div class="courier-actions">' +
           '<button type="button" data-st="delivered" data-id="' + o.id + '" class="primary big">تم التسليم</button>' +
           '<button type="button" data-st="partial" data-id="' + o.id + '" class="big">تسليم جزئي</button>' +
           '<button type="button" data-st="postponed" data-id="' + o.id + '" class="big">مؤجل</button>' +
@@ -1709,9 +1816,9 @@ function renderCourier() {
           : '<p class="muted">' + (recorded ? 'تم تسجيل حالة هذه الشحنة، وأزرار الحالة معطلة.' : 'أزرار الحالة معطلة لأن الرحلة ليست نشطة.') + '</p>') +
         '</article>';
     }).join('') : emptyState('لا توجد شحنات في هذا العرض', filter === 'done' ? 'لم تُسجل حالات منجزة بعد في هذه الرحلة.' : 'كل شحنات هذه الرحلة منجزة.');
-    return '<section class="courier-trip"><h3>رحلة ' + numHtml(trip.id) + ' — ' + tripBadge(trip.status) + ' — أنجزت ' + numHtml(done) + ' من ' + numHtml(orders.length) + '</h3>' +
-      (trip.status !== 'active' ? '<p class="warn">الرحلة مجمدة بانتظار المكتب.</p>' : '') +
-      '<button type="button" class="primary big" data-request-close="' + trip.id + '" ' + (trip.status !== 'active' ? 'disabled' : '') + '>طلب تقفيلة هذه الرحلة</button>' + cards + '</section>';
+    return '<section class="courier-trip"><h3>' + esc(tripTitle(trip)) + ' — قسمك: ' + tripBadge(trip.section_status || trip.status) + ' — أنجزت ' + numHtml(done) + ' من ' + numHtml(orders.length) + '</h3>' +
+      ((trip.section_status || trip.status) !== 'active' ? '<p class="warn">قسمك مجمد بانتظار المكتب.</p>' : '') +
+      '<button type="button" class="primary big" data-request-close="' + trip.id + '" data-section="' + (trip.trip_courier_id || '') + '" ' + ((trip.section_status || trip.status) !== 'active' ? 'disabled' : '') + '>طلب تقفيلة قسمي</button>' + cards + '</section>';
   }).join('');
   const pct = totalOrders ? Math.round(totalDone / totalOrders * 100) : 0;
   $('#courierProgress').style.width = pct + '%';
@@ -1730,7 +1837,7 @@ function renderCourier() {
   box.innerHTML = sections || emptyState('لا توجد شحنات', 'لا توجد رحلة نشطة مسندة إليك الآن.');
   $$('[data-route-up]', box).forEach(b => b.onclick = () => moveCourierOrder(Number(b.dataset.routeUp), -1, Number(b.dataset.trip)));
   $$('[data-route-down]', box).forEach(b => b.onclick = () => moveCourierOrder(Number(b.dataset.routeDown), 1, Number(b.dataset.trip)));
-  $$('[data-request-close]', box).forEach(b => b.onclick = () => requestCloseFlow(Number(b.dataset.requestClose), b));
+  $$('[data-request-close]', box).forEach(b => b.onclick = () => requestCloseFlow(Number(b.dataset.requestClose), b, Number(b.dataset.section) || null));
   $$('[data-st]', box).forEach(b => b.onclick = () => courierStatusFlow(Number(b.dataset.id), b.dataset.st, b));
   $$('[data-ev]', box).forEach(b => b.onclick = () => { const f = $('#evf-' + b.dataset.ev); if (f) { f.hidden = false; const input = $('#evloc-' + b.dataset.ev); if (input) input.focus(); } });
   $$('[data-gps]', box).forEach(b => b.onclick = () => {
@@ -1747,7 +1854,7 @@ function moveCourierOrder(orderId, dir, tripId) {
   const j = i + dir;
   if (i < 0 || j < 0 || j >= orders.length) return;
   const tmp = orders[i]; orders[i] = orders[j]; orders[j] = tmp;
-  saveCourierRoute(trip.id, orders);
+  saveCourierRoute(trip.trip_courier_id || trip.id, orders);
   renderCourier();
 }
 function disableCourierCard(orderId, exceptBtn) {
@@ -1838,16 +1945,17 @@ async function courierEvasionFlow(orderId, btn) {
     }, { keepDisabledOnSuccess: true, loadingText: 'جاري إرسال الطلب…' });
   } catch (e) { renderCourier(); toast(e.message, true); }
 }
-async function requestCloseFlow(tripId, btnArg) {
+async function requestCloseFlow(tripId, btnArg, tripCourierId) {
   const btn = btnArg || $('#requestClose');
   const trip = tripId ? indexes.trips.get(Number(tripId)) : courierTrip();
   if (!trip) return;
+  const sectionId = tripCourierId || trip.trip_courier_id || null;
   const orders = courierTripOrders(trip);
   const remaining = orders.filter(o => !courierDone(o));
-  await confirmAction('طلب تقفيلة الرحلة', '<p>ستتجمد أزرار حالات الرحلة ' + numHtml(trip.id) + ' حتى يراجعها المكتب.</p>' + (remaining.length ? '<p class="warn">توجد ' + numHtml(remaining.length) + ' شحنة غير منجزة.</p>' : '<p>كل شحنات الرحلة مسجلة.</p>'), 'طلب التقفيلة', async () => {
+  await confirmAction('طلب تقفيلة قسمي', '<p>ستتجمد أزرار حالات قسمك في ' + esc(tripTitle(trip)) + ' حتى يراجعها المكتب.</p>' + (remaining.length ? '<p class="warn">توجد ' + numHtml(remaining.length) + ' شحنة غير منجزة.</p>' : '<p>كل شحنات قسمك مسجلة.</p>'), 'طلب التقفيلة', async () => {
     await withButtonLock(btn, async () => {
-      await queueEvent(newEvent('trip.request_close', null, { trip_id: trip.id }, trip.id));
-      trip.status = 'awaiting_close';
+      await queueEvent(newEvent('trip.request_close', null, { trip_id: trip.id, trip_courier_id: sectionId }, trip.id, sectionId));
+      trip.section_status = 'awaiting_close';
       await saveMirror(); renderCourier();
       toast('تم طلب التقفيلة وتجمدت أزرار حالات الرحلة.');
     }, { keepDisabledOnSuccess: true, loadingText: 'جاري طلب التقفيلة…' });
@@ -2418,7 +2526,7 @@ function bindEvents() {
     try {
       await withButtonLock(e.currentTarget, async () => {
         const tripId = Number(($('#bulkTrip') || {}).value) || 0;
-        const body = tripId ? { trip_id: tripId, order_ids: ids, codes } : { courier_user_id: Number($('#bulkCourier').value), order_ids: ids, codes };
+        const body = tripId ? { trip_id: tripId, courier_user_id: Number($('#bulkCourier').value), order_ids: ids, codes } : { courier_user_id: Number($('#bulkCourier').value), order_ids: ids, codes };
         const r = await ApiClient.post('/api/orders/bulk-assign', body);
         selectedOrders.clear();
         if ($('#bulkCodes')) $('#bulkCodes').value = '';
@@ -2457,7 +2565,13 @@ function bindEvents() {
       toast('نُزّل كشف الراسل بصيغة XLSX.');
     } catch (err) { toast(err.message, true); }
   };
-  $('#tripSelect').addEventListener('change', () => { lastPreview = null; $('#tripReport').innerHTML = ''; updateTripControls(); showClosing(null); });
+  $('#tripSelect').addEventListener('change', () => { lastPreview = null; $('#tripReport').innerHTML = ''; renderEntryData(); updateTripControls(); showClosing(null); });
+  const tripCourierSelect = $('#tripCourierSelect');
+  if (tripCourierSelect) tripCourierSelect.addEventListener('change', () => { lastPreview = null; $('#tripReport').innerHTML = ''; updateTripControls(); showClosing(null); });
+  const tripStatusFilter = $('#tripStatusFilter');
+  if (tripStatusFilter) tripStatusFilter.addEventListener('change', async () => { setListState('trips', 'loading'); renderTrips(); try { await fetchTrips(); setListState('trips', 'ready'); } catch (e) { setListState('trips', 'error', e); toast(e.message, true); } renderTrips(); renderEntryData(); });
+  const closeAggregateBtn = $('#closeAggregateTrip');
+  if (closeAggregateBtn) closeAggregateBtn.onclick = closeAggregateFlow;
   $('#showClosing').onclick = e => showClosing(e.currentTarget);
   $('#cancelClose').onclick = cancelCloseFlow;
   $('#closeTrip').onclick = closeTripFlow;
@@ -2467,7 +2581,7 @@ function bindEvents() {
     const r = lastPreview; if (!r) return;
     const p = r.preview;
     const cb = p.courier_breakdown || {};
-    printHtml('إيصال تقفيلة رحلة ' + r.trip.id, '<p>المندوب: ' + esc(courierName(r.trip.courier_user_id)) + '</p><table><tbody>' +
+    printHtml('إيصال تقفيلة قسم مندوب — ' + tripTitle(r.trip), '<p>المندوب: ' + esc(p.trip_courier.courier_name || courierName(p.trip_courier.courier_user_id)) + '</p><table><tbody>' +
       '<tr><td>المحصل من العملاء</td><td>' + moneyHtml(p.cashCollected) + '</td></tr>' +
       '<tr><td>عمولات التسليم</td><td>' + moneyHtml(cb.delivery_commissions || 0) + '</td></tr>' +
       '<tr><td>عمولات التهرب المعتمد</td><td>' + moneyHtml(cb.evasion_commissions || 0) + '</td></tr>' +

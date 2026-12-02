@@ -242,16 +242,22 @@
 
     <section id="tripsView" class="view" hidden>
       <section class="card">
-        <h3>فتح رحلة جديدة</h3>
+        <h3>فتح رحلة مجمعة جديدة</h3>
         <div class="inline-form">
-          <select id="newTripCourier" aria-label="مندوب الرحلة"></select>
-          <button id="createTrip" type="button" class="primary">فتح رحلة للمندوب</button>
+          <input id="newTripTitle" placeholder="اسم الرحلة (اختياري)">
+          <input id="newTripDate" type="date" aria-label="تاريخ الرحلة">
+          <select id="newTripCourier" aria-label="أول مندوب في الرحلة"></select>
+          <button id="createTrip" type="button" class="primary">فتح رحلة مجمعة</button>
         </div>
-        <p class="muted">بعد فتح الرحلة أضف إليها الشحنات الجاهزة بالمخزن من بطاقة إدارة الرحلة، ويمكن سحب إسناد أي شحنة لم تُسلَّم بعد ما دامت الرحلة نشطة.</p>
+        <p class="muted">الرحلة المجمعة تضم كل المناديب، ولكل مندوب قسم وتقفيلة مستقلة داخلها. أضف الشحنات الجاهزة بالمخزن من إدارة الرحلة مع اختيار المندوب، ويمكن سحب إسناد أي شحنة لم تُسلَّم بعد ما دام قسم المندوب نشطًا.</p>
       </section>
 
       <section class="card">
         <h3>الرحلات</h3>
+        <div class="inline-form">
+          <label>عرض الرحلات <select id="tripStatusFilter"><option value="">كل الرحلات</option><option value="open" selected>المفتوحة والعهد المعلقة</option><option value="active">نشطة</option><option value="awaiting_close">بها أقسام بانتظار التقفيلة</option><option value="closed">مقفولة</option></select></label>
+        </div>
+        <div id="pendingCustodyBox"></div>
         <div class="table-wrap"><table id="tripsTable" class="responsive-table"></table></div>
       </section>
 
@@ -261,12 +267,14 @@
       </section>
 
       <section class="card">
-        <h3>تقفيلة رحلة</h3>
+        <h3>تقفيلة قسم مندوب داخل رحلة مجمعة</h3>
         <div class="inline-form">
-          <select id="tripSelect"></select>
-          <button id="showClosing" type="button">معاينة التقفيلة</button>
+          <select id="tripSelect" aria-label="الرحلة المجمعة"></select>
+          <select id="tripCourierSelect" aria-label="قسم المندوب"></select>
+          <button id="showClosing" type="button">معاينة تقفيلة القسم</button>
           <button id="cancelClose" type="button">إلغاء طلب التقفيلة</button>
           <button id="printTrip" type="button">طباعة إيصال التقفيلة</button>
+          <button id="closeAggregateTrip" type="button">إغلاق الرحلة المجمعة</button>
         </div>
         <div class="inline-form">
           <label>الكاش المستلم فعليًا من المندوب
@@ -436,6 +444,6 @@
 
 <div id="printArea" class="print-area" aria-hidden="true"></div>
 <script src="assets/calc.js"></script>
-<script src="assets/app.js?v=10"></script>
+<script src="assets/app.js?v=11"></script>
 </body>
 </html>
