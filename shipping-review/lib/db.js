@@ -17,7 +17,7 @@ let sqlite = null;
 let pool = null;
 let initPromise = null;
 /* عند تغيير الجداول أو الفهارس أو الترحيلات يجب رفع هذه النسخة حتى تُعاد التهيئة مرة واحدة. */
-const SCHEMA_VERSION = '2026-12-02-init-lock-v1';
+const SCHEMA_VERSION = '2026-12-02-prelaunch-3a-v1';
 
 function pgSql(sql) {
   // ترجمة ? إلى $n خارج النصوص المفردة فقط، حتى لا تُفسد علامة استفهام داخل قيمة نصية.
@@ -37,7 +37,8 @@ const TABLES = [
   ['login_attempts', `ip TEXT PRIMARY KEY, failures INTEGER DEFAULT 0, window_started_at TEXT DEFAULT '', blocked_until TEXT DEFAULT '', updated_at TEXT DEFAULT CURRENT_TIMESTAMP`],
   ['merchants', `id PK, name TEXT NOT NULL, phone TEXT DEFAULT '', opening_balance REAL DEFAULT 0, created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
   ['areas', `id PK, name TEXT NOT NULL, courier_fee_base REAL DEFAULT 0, company_profit_base REAL DEFAULT 0, default_cod_amount REAL DEFAULT 0`],
-  ['orders', `id PK, code TEXT UNIQUE NOT NULL, merchant_id INTEGER REFERENCES merchants(id), customer_name TEXT DEFAULT '', phone TEXT DEFAULT '', address TEXT DEFAULT '', area_id INTEGER REFERENCES areas(id), cod_amount REAL DEFAULT 0, actual_collected_amount REAL DEFAULT 0, status TEXT DEFAULT 'new', multiplier REAL DEFAULT 1, extra_bearer TEXT DEFAULT 'sender', frozen_courier_fee_base REAL, frozen_company_profit_base REAL, frozen_courier_fee REAL, frozen_office_service REAL, frozen_company_profit REAL, current_trip_id INTEGER, delivery_channel TEXT DEFAULT 'courier', is_exchange INTEGER DEFAULT 0, exchange_received INTEGER DEFAULT 0, warehouse_received INTEGER DEFAULT 0, postpone_count INTEGER DEFAULT 0, partial_desc TEXT DEFAULT '', partial_photo TEXT DEFAULT '', settled INTEGER DEFAULT 0, settled_in_trip_id INTEGER, statement_id INTEGER, custody_status TEXT DEFAULT 'awaiting_pickup', custody_since TEXT DEFAULT '', intake_batch_id INTEGER, received_at TEXT DEFAULT '', returned_at TEXT DEFAULT '', handover_id INTEGER, handed_to_sender_at TEXT DEFAULT '', external_ref TEXT DEFAULT '', notes TEXT DEFAULT '', status_reason_code TEXT DEFAULT '', status_reason_note TEXT DEFAULT '', status_reason_at TEXT DEFAULT '', status_reason_by TEXT DEFAULT '', order_photo_name TEXT DEFAULT '', incident_type TEXT DEFAULT '', incident_bearer TEXT DEFAULT '', incident_amount REAL DEFAULT 0, incident_note TEXT DEFAULT '', incident_by TEXT DEFAULT '', incident_at TEXT DEFAULT '', incident_trip_id INTEGER, incident_courier_user_id INTEGER, incident_ledger_id INTEGER, version INTEGER DEFAULT 1, created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP`],
+  ['merchant_area_prices', `id PK, merchant_id INTEGER NOT NULL REFERENCES merchants(id), area_id INTEGER NOT NULL REFERENCES areas(id), office_service REAL NOT NULL, courier_fee REAL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(merchant_id, area_id)`],
+  ['orders', `id PK, code TEXT UNIQUE NOT NULL, merchant_id INTEGER REFERENCES merchants(id), customer_name TEXT DEFAULT '', phone TEXT DEFAULT '', address TEXT DEFAULT '', area_id INTEGER REFERENCES areas(id), cod_amount REAL DEFAULT 0, actual_collected_amount REAL DEFAULT 0, status TEXT DEFAULT 'new', multiplier REAL DEFAULT 1, extra_bearer TEXT DEFAULT 'sender', frozen_courier_fee_base REAL, frozen_company_profit_base REAL, frozen_courier_fee REAL, frozen_office_service REAL, frozen_company_profit REAL, current_trip_id INTEGER, delivery_channel TEXT DEFAULT 'courier', is_exchange INTEGER DEFAULT 0, exchange_received INTEGER DEFAULT 0, warehouse_received INTEGER DEFAULT 0, postpone_count INTEGER DEFAULT 0, partial_desc TEXT DEFAULT '', partial_photo TEXT DEFAULT '', settled INTEGER DEFAULT 0, settled_in_trip_id INTEGER, statement_id INTEGER, custody_status TEXT DEFAULT 'awaiting_pickup', custody_since TEXT DEFAULT '', intake_batch_id INTEGER, received_at TEXT DEFAULT '', returned_at TEXT DEFAULT '', handover_id INTEGER, handed_to_sender_at TEXT DEFAULT '', external_ref TEXT DEFAULT '', notes TEXT DEFAULT '', status_reason_code TEXT DEFAULT '', status_reason_note TEXT DEFAULT '', status_reason_at TEXT DEFAULT '', status_reason_by TEXT DEFAULT '', order_photo_name TEXT DEFAULT '', incident_type TEXT DEFAULT '', incident_bearer TEXT DEFAULT '', incident_amount REAL DEFAULT 0, incident_note TEXT DEFAULT '', incident_by TEXT DEFAULT '', incident_at TEXT DEFAULT '', incident_trip_id INTEGER, incident_courier_user_id INTEGER, incident_ledger_id INTEGER, allow_open INTEGER DEFAULT 0, incident_scope TEXT DEFAULT '', version INTEGER DEFAULT 1, created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP`],
   ['intake_batches', `id PK, merchant_id INTEGER REFERENCES merchants(id), source_name TEXT DEFAULT '', expected_count INTEGER DEFAULT 0, created_by TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
   ['intake_receipts', `id PK, merchant_id INTEGER NOT NULL REFERENCES merchants(id), declared_count INTEGER DEFAULT 0, received_count INTEGER DEFAULT 0, shortage_count INTEGER DEFAULT 0, extra_count INTEGER DEFAULT 0, codes_json TEXT DEFAULT '[]', rejected_json TEXT DEFAULT '[]', created_by TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
   ['return_handovers', `id PK, merchant_id INTEGER NOT NULL REFERENCES merchants(id), order_count INTEGER DEFAULT 0, codes_json TEXT DEFAULT '[]', created_by TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
@@ -90,7 +91,8 @@ const INDEXES = [
   'CREATE INDEX IF NOT EXISTS idx_payouts_merchant ON merchant_payouts(merchant_id)',
   'CREATE INDEX IF NOT EXISTS idx_intake_receipts_merchant ON intake_receipts(merchant_id, created_at)',
   'CREATE INDEX IF NOT EXISTS idx_orders_incident ON orders(incident_type, incident_bearer)',
-  'CREATE INDEX IF NOT EXISTS idx_orders_reason ON orders(status_reason_code)'
+  'CREATE INDEX IF NOT EXISTS idx_orders_reason ON orders(status_reason_code)',
+  'CREATE INDEX IF NOT EXISTS idx_merchant_area_prices ON merchant_area_prices(merchant_id, area_id)'
 ];
 
 /* فهارس بحث نصي لحجم آلاف الشحنات يوميًا:
@@ -224,12 +226,20 @@ const CUSTODY_BACKFILL_SQL = `UPDATE orders SET custody_status = CASE
 const CUSTODY_SPLIT_SQL = `UPDATE orders SET custody_status = CASE WHEN status='postponed' THEN 'warehouse_postponed' ELSE 'warehouse_return_final' END
   WHERE custody_status='warehouse_return'`;
 
+/* الجولة 3-أ: مسموح بالفتح للبوليصة، ونطاق الحادثة (مندوب/مخزن) حتى لا تمس
+   حادثة المخزن تقفيلة المندوب المقفولة. */
+const ORDER_PRELAUNCH_COLUMNS = [
+  ['allow_open', 'INTEGER DEFAULT 0'],
+  ['incident_scope', "TEXT DEFAULT ''"]
+];
+
 async function migratePg(query) {
   const q = query || pool.query.bind(pool);
   await q('ALTER TABLE areas ADD COLUMN IF NOT EXISTS default_cod_amount DOUBLE PRECISION DEFAULT 0');
   for (const [col, def] of ORDER_CUSTODY_COLUMNS) await q('ALTER TABLE orders ADD COLUMN IF NOT EXISTS ' + col + ' ' + def);
   for (const [col, def] of ORDER_FREEZE_COLUMNS) await q('ALTER TABLE orders ADD COLUMN IF NOT EXISTS ' + col + ' ' + def.replace('REAL', 'DOUBLE PRECISION'));
   for (const [col, def] of ORDER_ROUND8_COLUMNS) await q('ALTER TABLE orders ADD COLUMN IF NOT EXISTS ' + col + ' ' + def.replace('REAL', 'DOUBLE PRECISION'));
+  for (const [col, def] of ORDER_PRELAUNCH_COLUMNS) await q('ALTER TABLE orders ADD COLUMN IF NOT EXISTS ' + col + ' ' + def);
   await q('ALTER TABLE merchant_statements ADD COLUMN IF NOT EXISTS payout_to_sender DOUBLE PRECISION DEFAULT 0');
   await q(FREEZE_BACKFILL_SQL);
   await q(`UPDATE orders SET
@@ -260,6 +270,7 @@ function migrateSqlite() {
   for (const [col, def] of ORDER_CUSTODY_COLUMNS) if (!orderCols.includes(col)) sqlite.exec('ALTER TABLE orders ADD COLUMN ' + col + ' ' + def);
   for (const [col, def] of ORDER_FREEZE_COLUMNS) if (!orderCols.includes(col)) sqlite.exec('ALTER TABLE orders ADD COLUMN ' + col + ' ' + def);
   for (const [col, def] of ORDER_ROUND8_COLUMNS) if (!orderCols.includes(col)) sqlite.exec('ALTER TABLE orders ADD COLUMN ' + col + ' ' + def);
+  for (const [col, def] of ORDER_PRELAUNCH_COLUMNS) if (!orderCols.includes(col)) sqlite.exec('ALTER TABLE orders ADD COLUMN ' + col + ' ' + def);
   const stmtCols = sqlite.prepare('PRAGMA table_info(merchant_statements)').all().map(c => c.name);
   if (!stmtCols.includes('payout_to_sender')) sqlite.exec('ALTER TABLE merchant_statements ADD COLUMN payout_to_sender REAL DEFAULT 0');
   sqlite.exec(FREEZE_BACKFILL_SQL);

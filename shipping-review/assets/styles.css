@@ -202,7 +202,25 @@ tr:last-child td{border-bottom:0}
   .print-doc table{width:100%;border-collapse:collapse;min-width:0}
   .print-doc th,.print-doc td{border:1px solid #000;padding:6px;text-align:right}
   .print-doc footer{margin-top:36px;display:flex;justify-content:space-between;gap:20px}
+  /* بوليصات الشحن */
+  .waybill{font-family:system-ui,Tahoma,Arial,sans-serif;border:2px solid #000;padding:4mm;box-sizing:border-box;overflow:hidden}
+  .waybill-head{display:flex;justify-content:space-between;border-bottom:1px solid #000;padding-bottom:2mm;margin-bottom:2mm;font-size:11pt}
+  .waybill-barcode{text-align:center;margin:2mm 0}
+  .waybill-barcode svg{width:100%;height:14mm}
+  .waybill-code{font-size:14pt;font-weight:800;letter-spacing:1px}
+  .waybill-row{display:flex;gap:3mm;border-bottom:1px dashed #666;padding:1.5mm 0;font-size:11pt}
+  .waybill-row span{flex:0 0 28mm;color:#333}
+  .waybill-cod{font-size:16pt;font-weight:900;text-align:center;border:2px solid #000;padding:2mm;margin:2mm 0}
+  .waybill-badges{display:flex;gap:2mm;flex-wrap:wrap;margin:2mm 0}
+  .label-badge{border:2px solid #000;border-radius:2mm;padding:1mm 3mm;font-weight:800;font-size:11pt}
+  .waybill-notes{font-size:10pt;border-top:1px dashed #666;padding-top:1.5mm}
+  #printArea.labels-thermal .waybill{width:100mm;height:150mm;page-break-after:always;page:thermal-label}
+  #printArea.labels-a4{display:grid!important;grid-template-columns:1fr 1fr;gap:4mm}
+  #printArea.labels-a4 .waybill{height:138mm;page-break-inside:avoid}
 }
+@page{margin:6mm}
+@page thermal-label{size:100mm 150mm;margin:0}
+#printArea.labels-thermal{margin:0}
 .scan-box{border:2px solid var(--border,#ccc);border-radius:12px;padding:14px;margin:12px 0}
 .scan-box input{width:100%;font-size:1.4rem;padding:12px;text-align:center}
 .scan-result{font-size:1.1rem;font-weight:700;min-height:1.4em;margin:8px 0 0}

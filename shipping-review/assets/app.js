@@ -241,7 +241,8 @@ const ApiClient = {
   },
   get(p) { return this.call(p); },
   post(p, body) { return this.call(p, { method: 'POST', body: body || {} }); },
-  put(p, body) { return this.call(p, { method: 'PUT', body: body || {} }); }
+  put(p, body) { return this.call(p, { method: 'PUT', body: body || {} }); },
+  delete(p) { return this.call(p, { method: 'DELETE' }); }
 };
 
 async function withButtonLock(btn, fn, opts) {
@@ -592,6 +593,7 @@ async function load() {
     if (!S.orders) S = normalizeBoot(S);
     toast('وضع عدم الاتصال: تُعرض بيانات آخر مزامنة محفوظة على الجهاز.', true);
   }
+  await loadMerchantAreaPrices();
   await loadRouteData(currentRoute);
   render();
   startLocalEvents();
@@ -841,6 +843,9 @@ function renderEntryData() {
   const areaOptions = (S.areas || []).map(a => '<option value="' + a.id + '">' + esc(a.name) + '</option>').join('');
   preserveSelectValue(document.querySelector('#orderForm [name=merchant_id]'), merchantOptions);
   preserveSelectValue(document.querySelector('#orderForm [name=area_id]'), areaOptions);
+  preserveSelectValue(document.querySelector('#priceForm [name=merchant_id]'), merchantOptions);
+  preserveSelectValue(document.querySelector('#priceForm [name=area_id]'), areaOptions);
+  renderPricesList();
   preserveSelectValue($('#statementSender'), merchantOptions);
   preserveSelectValue($('#senderFilter'), '<option value="">كل الرواسل</option>' + merchantOptions);
   preserveSelectValue($('#areaFilter'), '<option value="">كل المناطق</option>' + areaOptions);
@@ -866,6 +871,26 @@ function areaDefaultCod() {
   const area = selectedArea();
   return area ? numVal(area.default_cod_amount) : 0;
 }
+/* أسعار راسل×منطقة الخاصة: تُجلب من الخادم وتُستخدم في معاينة الرسوم كما في التجميد. */
+let merchantAreaPrices = [];
+async function loadMerchantAreaPrices() {
+  if (!S || !['manager', 'office'].includes(S.user.role)) { merchantAreaPrices = []; return; }
+  try { merchantAreaPrices = (await ApiClient.get('/api/merchant-area-prices')).prices || []; } catch (e) { merchantAreaPrices = []; }
+}
+function customPriceFor(merchantId, areaId) {
+  return merchantAreaPrices.find(p => Number(p.merchant_id) === Number(merchantId) && Number(p.area_id) === Number(areaId)) || null;
+}
+function renderPricesList() {
+  const box = $('#pricesList');
+  if (!box) return;
+  box.innerHTML = merchantAreaPrices.length ? merchantAreaPrices.map(p => '<li>' + esc(p.merchant_name) + ' — ' + esc(p.area_name) + '<br><small>خدمة مكتب خاصة: ' + moneyHtml(p.office_service) + (p.courier_fee !== null && p.courier_fee !== undefined ? ' — عمولة مندوب خاصة: ' + moneyHtml(p.courier_fee) : ' — عمولة المنطقة العامة') + '</small> <button type="button" data-delete-price="' + p.id + '">حذف</button></li>').join('') : '<li>لا أسعار خاصة بعد.</li>';
+  $$('[data-delete-price]', box).forEach(b => b.onclick = async () => {
+    await confirmAction('حذف سعر خاص', '<p>سيُحذف هذا السعر الخاص وتعود الشحنات الجديدة لأسعار المنطقة العامة. الشحنات المجمدة القائمة لا تتغير.</p>', 'حذف', async () => {
+      await ApiClient.delete('/api/merchant-area-prices/' + b.dataset.deletePrice);
+      await loadMerchantAreaPrices(); renderPricesList(); updateOrderFeePreview(false); toast('تم حذف السعر الخاص.');
+    });
+  });
+}
 function updateOrderFeePreview(forceFill) {
   const form = $('#orderForm');
   if (!form || !S) return;
@@ -875,9 +900,10 @@ function updateOrderFeePreview(forceFill) {
   const def = areaDefaultCod();
   if (forceFill || codInput.dataset.manual !== '1') codInput.value = def ? String(def) : '';
   const effectiveCod = numVal(codInput.value) > 0 ? numVal(codInput.value) : def;
-  const m = ShippingCalc.computeOrderMoney({ cod_amount: effectiveCod, status: 'delivered', multiplier: form.elements.multiplier.value, extraBearer: form.elements.extra_bearer.value }, area);
+  const pricing = ShippingCalc.effectiveAreaPricing(area, customPriceFor(form.elements.merchant_id.value, area.id));
+  const m = ShippingCalc.computeOrderMoney({ cod_amount: effectiveCod, status: 'delivered', multiplier: form.elements.multiplier.value, extraBearer: form.elements.extra_bearer.value }, pricing);
   const manual = codInput.dataset.manual === '1' && numVal(codInput.value) !== def;
-  $('#orderFeePreview').innerHTML = 'سعر المنطقة الافتراضي: ' + moneyHtml(def) + ' — قيمة التحصيل ' + (manual ? 'المعدّلة يدويًا: ' + moneyHtml(codInput.value) : 'الحالية: ' + moneyHtml(effectiveCod)) + '<br>أجرة المندوب: ' + moneyHtml(m.courier_fee) + ' — ربح الشركة: ' + moneyHtml(m.company_profit) + ' — خدمة المكتب: ' + moneyHtml(m.office_service_fee) + (m.warning ? '<br><span class="warn">' + esc(m.warning) + '</span>' : '');
+  $('#orderFeePreview').innerHTML = 'سعر المنطقة الافتراضي: ' + moneyHtml(def) + ' — قيمة التحصيل ' + (manual ? 'المعدّلة يدويًا: ' + moneyHtml(codInput.value) : 'الحالية: ' + moneyHtml(effectiveCod)) + '<br>أجرة المندوب: ' + moneyHtml(m.courier_fee) + ' — ربح الشركة: ' + moneyHtml(m.company_profit) + ' — خدمة المكتب: ' + moneyHtml(m.office_service_fee) + (pricing.is_custom ? '<br><strong>سعر خاص لهذا الراسل في هذه المنطقة.</strong>' : '') + (m.warning ? '<br><span class="warn">' + esc(m.warning) + '</span>' : '');
 }
 
 function orderSearchText(o) {
@@ -926,6 +952,7 @@ function renderOrders() {
         (S.user.role === 'manager' && trip && trip.status === 'closed' && !o.settled ? '<button type="button" data-editclosed="' + o.id + '" data-trip="' + trip.id + '">تعديل رحلة مقفولة</button>' : '') +
         (!o.settled && !(trip && trip.status === 'closed') ? '<button type="button" data-edit-order="' + o.id + '">تعديل البيانات</button>' : '') +
         (!o.settled && !(trip && trip.status === 'closed') && !['delivered', 'partial', 'lost', 'damaged'].includes(o.status) ? '<button type="button" data-incident-order="' + o.id + '">مفقود / تالف</button>' : '') +
+        (S.user.role === 'manager' && !o.settled && !o.statement_id && !o.incident_type && ['warehouse_ready', 'warehouse_postponed', 'warehouse_return_final'].includes(o.custody_status) ? '<button type="button" data-warehouse-incident="' + o.id + '">حادثة مخزنية</button>' : '') +
       '</td></tr>';
   }).join('');
   const ordGuard = listGuardHtml('orders', 'جاري تحميل الشحنات…', 'تعذر تحميل الشحنات');
@@ -945,6 +972,7 @@ function renderOrders() {
   $$('[data-editclosed]', table).forEach(b => b.onclick = () => editClosedTrip(Number(b.dataset.editclosed), Number(b.dataset.trip), b));
   $$('[data-edit-order]', table).forEach(b => b.onclick = () => editOrderFlow(Number(b.dataset.editOrder), b));
   $$('[data-incident-order]', table).forEach(b => b.onclick = () => incidentFlow(Number(b.dataset.incidentOrder), b));
+  $$('[data-warehouse-incident]', table).forEach(b => b.onclick = () => warehouseIncidentFlow(Number(b.dataset.warehouseIncident), b));
   refreshActionStates();
 }
 async function editOrderFlow(orderId, btn) {
@@ -959,6 +987,7 @@ async function editOrderFlow(orderId, btn) {
     '<label>قيمة التحصيل <input name="cod_amount" inputmode="decimal" value="' + esc(o.cod_amount) + '" required></label>' +
     '<label>معامل أجرة المندوب <select name="multiplier">' + [1, 1.5, 2, 3].map(m => '<option value="' + m + '"' + (Number(o.multiplier || 1) === m ? ' selected' : '') + '>' + (m === 1 ? 'مرة واحدة' : m === 1.5 ? 'مرة ونصف' : m === 2 ? 'مرتين' : 'ثلاث مرات') + '</option>').join('') + '</select></label>' +
     '<label>زيادة المعامل على <select name="extra_bearer"><option value="sender"' + (o.extra_bearer !== 'company' ? ' selected' : '') + '>الراسل</option><option value="company"' + (o.extra_bearer === 'company' ? ' selected' : '') + '>الشركة</option></select></label>' +
+    '<label class="check"><input name="allow_open" type="checkbox"' + (o.allow_open ? ' checked' : '') + '> مسموح للعميل بفتح الطرد</label>' +
     '<label>ملاحظات <input name="notes" value="' + esc(o.notes || '') + '"></label>';
   await showModal({ title: 'تعديل بيانات شحنة', bodyHtml: body, confirmText: 'حفظ التعديل', validate: v => {
     if (!String(v.customer_name || '').trim()) return 'اسم العميل مطلوب.';
@@ -968,7 +997,7 @@ async function editOrderFlow(orderId, btn) {
   }, onConfirm: async values => {
     if (!navigator.onLine || sessionExpired) throw new Error('تعديل بيانات الشحنة يحتاج اتصالًا وجلسة نشطة.');
     await withButtonLock(btn, async () => {
-      const r = await ApiClient.post('/api/orders/' + orderId + '/edit', { customer_name: values.customer_name, phone: values.phone, address: values.address, area_id: Number(values.area_id), cod_amount: Number(values.cod_amount), multiplier: Number(values.multiplier), extra_bearer: values.extra_bearer, notes: values.notes });
+      const r = await ApiClient.post('/api/orders/' + orderId + '/edit', { customer_name: values.customer_name, phone: values.phone, address: values.address, area_id: Number(values.area_id), cod_amount: Number(values.cod_amount), multiplier: Number(values.multiplier), extra_bearer: values.extra_bearer, allow_open: !!values.allow_open, notes: values.notes });
       toast(r.refrozen ? 'تم حفظ التعديل وإعادة تجميد الأسعار.' : 'تم حفظ التعديل.');
       await load();
     }, { keepDisabledOnSuccess: true, loadingText: 'جاري حفظ التعديل…' });
@@ -996,6 +1025,28 @@ async function incidentFlow(orderId, btn) {
       toast(values.incident_type === 'lost' ? 'تم تسجيل الشحنة مفقودة.' : 'تم تسجيل الشحنة تالفة.');
       await load();
     }, { keepDisabledOnSuccess: true, loadingText: 'جاري تسجيل الحادث…' });
+  } });
+}
+async function warehouseIncidentFlow(orderId, btn) {
+  const o = orderById(orderId);
+  if (!o) return;
+  const body = '<p>حادثة مخزنية للشحنة ' + codeHtml(o.code) + ' — الطرد بعهدة المخزن (' + esc(o.custody_label || '') + ') وقيمة التحصيل: ' + moneyHtml(o.cod_amount) + '. التعويض يظهر في كشف الراسل دون أي مساس بتقفيلة المندوب.</p>' +
+    '<label>نوع الحادث <select name="incident_type"><option value="lost">مفقود بالمخزن</option><option value="damaged">تالف بالمخزن</option></select></label>' +
+    '<label>المتحمل للتكلفة <select name="incident_bearer"><option value="company">الشركة (تعويض للراسل)</option><option value="source">المصدر (تلف من الراسل — بلا تعويض)</option></select></label>' +
+    '<label>قيمة التعويض <input name="incident_amount" inputmode="decimal" value="' + esc(o.cod_amount) + '"></label>' +
+    '<label>ملاحظة الحادث <input name="incident_note" required placeholder="سبب وملابسات الفقد أو التلف بالمخزن"></label>';
+  await showModal({ title: 'تسجيل حادثة مخزنية', bodyHtml: body, confirmText: 'تسجيل الحادثة المخزنية', validate: v => {
+    if (!String(v.incident_note || '').trim()) return 'ملاحظة الحادثة إلزامية.';
+    if (v.incident_type === 'lost' && v.incident_bearer === 'source') return 'تلف المصدر يخص التالف فقط.';
+    if (v.incident_bearer !== 'source' && !(Number(v.incident_amount) > 0)) return 'قيمة التعويض يجب أن تكون أكبر من صفر.';
+    return '';
+  }, onConfirm: async values => {
+    if (!navigator.onLine || sessionExpired) throw new Error('تسجيل الحادثة المخزنية يحتاج اتصالًا وجلسة نشطة.');
+    await withButtonLock(btn, async () => {
+      await ApiClient.post('/api/orders/' + orderId + '/incident', { scope: 'warehouse', incident_type: values.incident_type, incident_bearer: values.incident_bearer, incident_amount: Number(values.incident_amount), incident_note: values.incident_note });
+      toast('تم تسجيل الحادثة المخزنية؛ التعويض سيظهر في كشف الراسل.');
+      await load();
+    }, { keepDisabledOnSuccess: true, loadingText: 'جاري تسجيل الحادثة…' });
   } });
 }
 async function confirmWarehouseReceipt(orderId, exchange, btn) {
@@ -2170,8 +2221,37 @@ function bindPasswordToggles(root) {
     };
   });
 }
+/* بوليصات الشحن: حرارية 100×150مم أو A4 بأربع بوليصات، باركود Code128 محلي كـ SVG. */
+function labelHtml(companyName, l) {
+  const badges = (l.is_exchange ? '<span class="label-badge">طرد مقابل طرد — استبدال</span>' : '') + (l.allow_open ? '<span class="label-badge">مسموح بالفتح</span>' : '');
+  return '<div class="waybill">' +
+    '<div class="waybill-head"><strong>' + esc(companyName) + '</strong><span>' + esc(fmtDate(new Date())) + '</span></div>' +
+    '<div class="waybill-barcode">' + ShippingCalc.code128Svg(l.code, { height: 44 }) + '<div class="waybill-code">' + esc(l.code) + '</div></div>' +
+    '<div class="waybill-row"><span>الراسل</span><strong>' + esc(l.merchant_name) + '</strong></div>' +
+    '<div class="waybill-row"><span>العميل</span><strong>' + esc(l.customer_name) + '</strong></div>' +
+    '<div class="waybill-row"><span>الهاتف</span><strong dir="ltr">' + esc(l.phone) + '</strong></div>' +
+    '<div class="waybill-row"><span>المنطقة والعنوان</span><strong>' + esc(l.area_name) + (l.address ? ' — ' + esc(l.address) : '') + '</strong></div>' +
+    '<div class="waybill-cod">مبلغ التحصيل: ' + moneyHtml(l.cod_amount) + '</div>' +
+    (badges ? '<div class="waybill-badges">' + badges + '</div>' : '') +
+    (l.notes ? '<div class="waybill-notes">ملاحظات: ' + esc(l.notes) + '</div>' : '') +
+    '</div>';
+}
+async function printLabels(payload, btn) {
+  if (!navigator.onLine || sessionExpired) return toast('طباعة البوليصات تحتاج اتصالًا وجلسة نشطة.', true);
+  const format = ($('#labelFormat') && $('#labelFormat').value) || 'thermal';
+  await withButtonLock(btn, async () => {
+    const r = await ApiClient.post('/api/labels', { ...payload, format });
+    if (!r.labels.length) return toast('لا شحنات مطابقة لطباعة بوليصاتها.', true);
+    const area = $('#printArea');
+    area.className = 'print-area labels-' + (r.format === 'a4' ? 'a4' : 'thermal');
+    area.innerHTML = r.labels.map(l => labelHtml(r.company_name, l)).join('');
+    window.print();
+    toast('تم تجهيز ' + r.labels.length + ' بوليصة للطباعة.');
+  }, { loadingText: 'جاري تجهيز البوليصات…' });
+}
 function printHtml(title, body) {
-  $('#printArea').innerHTML = '<div class="print-doc"><header><h1>شركة شحن</h1><h2>' + esc(title) + '</h2><p>' + esc(fmtDate(new Date())) + '</p></header>' + body + '<footer><p>توقيع المحاسب: __________________</p><p>توقيع المندوب أو الراسل: __________________</p></footer></div>';
+  $('#printArea').className = 'print-area';
+  $('#printArea').innerHTML = '<div class="print-doc"><header><h1>' + esc((S && S.settings && S.settings.company_name) || 'شركة شحن') + '</h1><h2>' + esc(title) + '</h2><p>' + esc(fmtDate(new Date())) + '</p></header>' + body + '<footer><p>توقيع المحاسب: __________________</p><p>توقيع المندوب أو الراسل: __________________</p></footer></div>';
   window.print();
 }
 
@@ -2256,8 +2336,22 @@ function bindEvents() {
       }, { loadingText: 'جاري الإضافة…' });
     } catch (err) { toast(err.message, true); }
   };
+  const priceForm = $('#priceForm');
+  if (priceForm) priceForm.onsubmit = async e => {
+    e.preventDefault();
+    const form = e.target;
+    const fd = new FormData(form);
+    try {
+      await withButtonLock(submitButton(form), async () => {
+        await ApiClient.post('/api/merchant-area-prices', { merchant_id: Number(fd.get('merchant_id')), area_id: Number(fd.get('area_id')), office_service: fd.get('office_service'), courier_fee: String(fd.get('courier_fee') || '').trim() === '' ? null : fd.get('courier_fee') });
+        form.elements.office_service.value = ''; form.elements.courier_fee.value = '';
+        await loadMerchantAreaPrices(); renderPricesList(); updateOrderFeePreview(false); toast('تم حفظ السعر الخاص.');
+      }, { loadingText: 'جاري الحفظ…' });
+    } catch (err) { toast(err.message, true); }
+  };
   const orderForm = $('#orderForm');
   orderForm.elements.area_id.addEventListener('change', () => { orderForm.elements.cod_amount.dataset.manual = ''; updateOrderFeePreview(true); });
+  orderForm.elements.merchant_id.addEventListener('change', () => updateOrderFeePreview(false));
   orderForm.elements.multiplier.addEventListener('change', () => updateOrderFeePreview(false));
   orderForm.elements.extra_bearer.addEventListener('change', () => updateOrderFeePreview(false));
   orderForm.elements.cod_amount.addEventListener('input', e => { e.target.dataset.manual = '1'; updateOrderFeePreview(false); });
@@ -2273,7 +2367,7 @@ function bindEvents() {
       code: String(fd.get('code') || '').trim() || ('S' + Date.now().toString(36).toUpperCase()),
       merchant_id: Number(fd.get('merchant_id')), customer_name: fd.get('customer_name'), phone: normalizePhone(fd.get('phone') || ''),
       address: fd.get('address'), area_id: Number(fd.get('area_id')), cod_amount: fd.get('cod_amount'), multiplier: fd.get('multiplier'),
-      extra_bearer: fd.get('extra_bearer'), is_exchange: !!fd.get('is_exchange'), notes: String(fd.get('notes') || '')
+      extra_bearer: fd.get('extra_bearer'), is_exchange: !!fd.get('is_exchange'), allow_open: !!fd.get('allow_open'), notes: String(fd.get('notes') || '')
     };
     const photoFile = form.elements.order_photo && form.elements.order_photo.files[0];
     let photoDataUrl = '';
@@ -2420,6 +2514,12 @@ function bindEvents() {
   if (receiptCodesEl) receiptCodesEl.addEventListener('input', receiptCounter);
   const receiptDeclaredEl = $('#receiptDeclared');
   if (receiptDeclaredEl) receiptDeclaredEl.addEventListener('input', receiptCounter);
+  const printLabelsBtn = $('#printLabelsBtn');
+  if (printLabelsBtn) printLabelsBtn.onclick = () => {
+    const ids = selectedOrders.size ? [...selectedOrders] : (S.orders || []).map(o => o.id);
+    if (!ids.length) return toast('لا شحنات معروضة لطباعة بوليصاتها.', true);
+    printLabels({ order_ids: ids }, printLabelsBtn);
+  };
   const receiptBtn = $('#receiptBtn');
   if (receiptBtn) receiptBtn.onclick = async () => {
     const mid = $('#receiptSender').value;
@@ -2433,9 +2533,11 @@ function bindEvents() {
         const rec = r.receipt;
         $('#receiptResult').innerHTML = '<p>محضر رقم ' + numHtml(rec.id) + ' — الراسل: ' + esc(rec.merchant_name) + ' — المعلن: ' + numHtml(rec.declared_count) + ' — المستلم: ' + numHtml(rec.received_count) + (rec.shortage_count ? ' — الناقص: ' + numHtml(rec.shortage_count) : '') + (rec.extra_count ? ' — الزائد: ' + numHtml(rec.extra_count) : '') + '</p>' +
           (rec.rejected && rec.rejected.length ? '<p class="warn">أكواد لم تُستلم: ' + rec.rejected.map(x => esc(x.code || x.key) + ' (' + esc(x.message) + ')').join('؛ ') + '</p>' : '') +
-          '<div class="card-actions"><button type="button" id="printReceipt">طباعة المحضر</button><a class="button-link" href="/api/warehouse/intake-receipts/' + rec.id + '.xlsx">تنزيل المحضر Excel</a></div>';
+          '<div class="card-actions"><button type="button" id="printReceipt">طباعة المحضر</button><button type="button" id="printReceiptLabels">طباعة بوليصات الدفعة</button><a class="button-link" href="/api/warehouse/intake-receipts/' + rec.id + '.xlsx">تنزيل المحضر Excel</a></div>';
         const pb = $('#printReceipt');
         if (pb) pb.onclick = () => printHtml('محضر استلام — ' + rec.merchant_name, '<p>محضر رقم ' + rec.id + ' — المعلن: ' + rec.declared_count + ' — المستلم: ' + rec.received_count + ' — الناقص: ' + rec.shortage_count + ' — الزائد: ' + rec.extra_count + '</p><p>' + (rec.codes || []).map(codeHtml).join(' ') + '</p>');
+        const lb = $('#printReceiptLabels');
+        if (lb) lb.onclick = () => printLabels({ codes: rec.codes || [] }, lb);
         toast('تم إصدار محضر الاستلام.');
         receiptCodesEl.value = ''; receiptCounter();
         await load();

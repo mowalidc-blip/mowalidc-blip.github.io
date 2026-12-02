@@ -50,7 +50,7 @@ async function ensureSeed() {
         await DB.run('INSERT INTO merchants(name,phone) VALUES(?,?)', ['راسل تجريبي أ', '01111111111']);
         await DB.run('INSERT INTO merchants(name,phone) VALUES(?,?)', ['راسل تجريبي ب', '01222222222']);
       }
-      for (const [k, v] of [['evasion_fee_mode', 'full'], ['return_charge', 'free'], ['postponed_policy', 'warehouse'], ['cash_shortage_policy', 'record']]) {
+      for (const [k, v] of [['evasion_fee_mode', 'full'], ['return_charge', 'free'], ['postponed_policy', 'warehouse'], ['cash_shortage_policy', 'record'], ['company_name', 'شركة شحن']]) {
         await DB.run('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO NOTHING', [k, v]);
       }
       await cleanupSessions();
@@ -121,14 +121,14 @@ async function hybridBuildPush() {
     trips: trips.map(t => ({ external_ref: 'trip-' + t.id, courier_username: t.courier_username, status: t.status })),
     orders: orders.map(o => ({
       external_ref: 'ord-' + o.id, code: o.code, customer_name: o.customer_name, phone: o.phone, address: o.address,
-      cod_amount: o.cod_amount, multiplier: o.multiplier, extra_bearer: o.extra_bearer, is_exchange: o.is_exchange,
+      cod_amount: o.cod_amount, multiplier: o.multiplier, extra_bearer: o.extra_bearer, is_exchange: o.is_exchange, allow_open: o.allow_open || 0,
       frozen_courier_fee_base: o.frozen_courier_fee_base, frozen_company_profit_base: o.frozen_company_profit_base,
       frozen_courier_fee: o.frozen_courier_fee, frozen_office_service: o.frozen_office_service, frozen_company_profit: o.frozen_company_profit,
       version: o.version || 1,
       merchant_name: o.merchant_name, area_name: o.area_name || '', trip_external_ref: 'trip-' + o.trip_id,
       route_order: o.route_order, status: o.status, custody_status: o.custody_status,
       notes: o.notes || '', status_reason_code: o.status_reason_code || '', status_reason_note: o.status_reason_note || '',
-      incident_type: o.incident_type || '', incident_bearer: o.incident_bearer || '', incident_amount: o.incident_amount || 0, incident_note: o.incident_note || ''
+      incident_type: o.incident_type || '', incident_bearer: o.incident_bearer || '', incident_amount: o.incident_amount || 0, incident_note: o.incident_note || '', incident_scope: o.incident_scope || ''
     })),
     decisions: decisions.map(d => ({ order_external_ref: 'ord-' + d.order_id, decision: d.decision, decided_by: d.reviewed_by })),
     archives
@@ -277,12 +277,24 @@ function moneyWithSettings(o, settings) {
     // المعادلة مقفولة: المحصل = صافي الراسل + عمولة المندوب + ربح الشركة.
     m.company_earned = C.round2(m.office_charged - m.courier_due);
   }
-  if (o.status === 'returned' && settings.return_charge === 'charged') {
+  if (o.status === 'returned' && settings.return_charge === 'charged' && o.incident_scope !== 'warehouse') {
     m.courier_due = m.courier_fee; m.office_charged = m.office_service_fee; m.company_earned = m.company_profit; m.merchant_net = C.round2(0 - m.office_charged);
   }
   return m;
 }
 async function moneyFor(o) { return moneyWithSettings(o, await settingsMap()); }
+/* تسعير راسل×منطقة: السعر المخصص (خدمة مكتب خاصة + عمولة مندوب اختيارية) يتفوق على
+   أسعار المنطقة العامة لحظة تجميد الشحنة؛ بلا سعر خاص تُستخدم أسعار المنطقة. */
+async function resolvePricing(merchantId, area) {
+  if (!area) return C.effectiveAreaPricing(null, null);
+  if (!merchantId) return C.effectiveAreaPricing(area, null);
+  const custom = await DB.get('SELECT * FROM merchant_area_prices WHERE merchant_id=? AND area_id=?', [merchantId, area.id]);
+  return C.effectiveAreaPricing(area, custom);
+}
+async function pricingMap() {
+  const rows = await DB.all('SELECT * FROM merchant_area_prices');
+  return new Map(rows.map(r => [r.merchant_id + ':' + r.area_id, r]));
+}
 /* أسباب التأجيل/المرتجع: مصدر واحد من calc حتى لا تختلف الواجهة عن الخادم. */
 function statusReasonOf(payload) {
   const p = payload || {};
@@ -374,6 +386,7 @@ async function orderRowsBatch(rows) {
       order_photo_name: o.order_photo_name || '', order_photo_path: o.order_photo_name ? '/api/photos/' + o.order_photo_name : '',
       incident_type: o.incident_type || '', incident_bearer: o.incident_bearer || '', incident_amount: C.num(o.incident_amount),
       incident_note: o.incident_note || '', incident_by: o.incident_by || '', incident_at: o.incident_at || '',
+      incident_scope: o.incident_scope || '', allow_open: !!o.allow_open,
       incident_trip_id: o.incident_trip_id || null, incident_courier_user_id: o.incident_courier_user_id || null, incident_ledger_id: o.incident_ledger_id || null,
       partial_desc: o.partial_desc, partial_photo: o.partial_photo, settled: !!o.settled, settled_in_trip_id: o.settled_in_trip_id,
       statement_id: o.statement_id, version: o.version || 1, ...custodyViewFields(o), area: area ? { id: area.id, name: area.name, courier_fee_base: area.courier_fee_base, company_profit_base: area.company_profit_base, default_cod_amount: area.default_cod_amount || 0 } : null,
@@ -1001,11 +1014,11 @@ async function applyOfficeOrderCreate(user, payload) {
   const area = payload.area_id ? await DB.get('SELECT * FROM areas WHERE id=?', [payload.area_id]) : null;
   const multiplier = C.num(payload.multiplier) || 1;
   const extraBearer = payload.extra_bearer === 'company' ? 'company' : 'sender';
-  const frozen = C.freezeFromArea({ multiplier, extraBearer }, area);
+  const frozen = C.freezeFromArea({ multiplier, extraBearer }, await resolvePricing(payload.merchant_id || null, area));
   let photoName = '';
   try { photoName = await resolveOrderPhoto(user, payload); } catch (e) { return { status: 'conflict', reason: e.message }; }
-  const id = await DB.insertId('INSERT INTO orders(code,merchant_id,customer_name,phone,address,area_id,cod_amount,multiplier,extra_bearer,frozen_courier_fee_base,frozen_company_profit_base,frozen_courier_fee,frozen_office_service,frozen_company_profit,is_exchange,custody_status,custody_since,notes,order_photo_name) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-    [code, payload.merchant_id || null, payload.customer_name || '', phoneCheck.phone, payload.address || '', payload.area_id || null, resolveCodAmount(payload, area), multiplier, extraBearer, frozen.frozen_courier_fee_base, frozen.frozen_company_profit_base, frozen.frozen_courier_fee, frozen.frozen_office_service, frozen.frozen_company_profit, payload.is_exchange ? 1 : 0, 'awaiting_pickup', custodySqlStamp(), String(payload.notes || ''), photoName]);
+  const id = await DB.insertId('INSERT INTO orders(code,merchant_id,customer_name,phone,address,area_id,cod_amount,multiplier,extra_bearer,frozen_courier_fee_base,frozen_company_profit_base,frozen_courier_fee,frozen_office_service,frozen_company_profit,is_exchange,allow_open,custody_status,custody_since,notes,order_photo_name) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+    [code, payload.merchant_id || null, payload.customer_name || '', phoneCheck.phone, payload.address || '', payload.area_id || null, resolveCodAmount(payload, area), multiplier, extraBearer, frozen.frozen_courier_fee_base, frozen.frozen_company_profit_base, frozen.frozen_courier_fee, frozen.frozen_office_service, frozen.frozen_company_profit, payload.is_exchange ? 1 : 0, payload.allow_open ? 1 : 0, 'awaiting_pickup', custodySqlStamp(), String(payload.notes || ''), photoName]);
   await audit(user, 'sync.order_create', 'order', id, null, { code, order_photo: !!photoName });
   return { status: 'applied', result: { id, code } };
 }
@@ -1097,7 +1110,8 @@ const FIELD_ALIASES = {
   multiplier: ['multiplier', 'معامل المندوب', 'المعامل', 'معامل'],
   extra_bearer: ['extra_bearer', 'متحمل الزيادة', 'تحمل الزيادة', 'زيادة المعامل على', 'extra bearer'],
   notes: ['notes', 'الملاحظات', 'ملاحظات', 'ملاحظات الراسل', 'تعليمات خاصة', 'note'],
-  is_exchange: ['is_exchange', 'طرد مقابل طرد', 'تبديل', 'exchange']
+  is_exchange: ['is_exchange', 'طرد مقابل طرد', 'تبديل', 'exchange'],
+  allow_open: ['allow_open', 'مسموح بالفتح', 'فتح الطرد', 'الفتح مسموح', 'open']
 };
 const MAX_IMPORT_ROWS = 10000;
 function normalizeExtraBearer(v) {
@@ -1122,6 +1136,7 @@ function mapRow(headers, cells, mapping) {
   const out = {};
   for (const [field, header] of Object.entries(mapping || {})) out[field] = byHeader[header] ?? '';
   out.is_exchange = ['1', 'true', 'نعم', 'yes'].includes(String(out.is_exchange || '').trim().toLowerCase());
+  out.allow_open = ['1', 'true', 'نعم', 'yes'].includes(String(out.allow_open || '').trim().toLowerCase());
   return out;
 }
 /* تحقق صفوف الاستيراد دون حفظ: هاتف مصري، سعر صفري/مفقود (مع تعويض افتراضي المنطقة)،
@@ -1213,14 +1228,16 @@ async function importMappedRows(user, mappedRows) {
         [batch.merchantId, 'استيراد شيت', batch.count, user.name]);
     }
     const areaById = new Map([...areaByName.values()].map(a => [a.id, a]));
+    const prices = await pricingMap();
     const values = valid.map(({ detail, row }) => {
       const merchantId = row.merchant_id || (row.merchant_name ? (merchantByName.get(String(row.merchant_name).trim()) || null) : null);
       const areaId = row.area_id || (row.area_name ? ((areaByName.get(String(row.area_name).trim()) || {}).id || null) : null);
       const batch = batchByMerchant.get(merchantId || 0);
-      const frozen = C.freezeFromArea({ multiplier: detail.multiplier, extraBearer: detail.extra_bearer }, areaId ? areaById.get(areaId) : null);
-      return [detail.code, merchantId, row.customer_name || '', detail.phone, row.address || '', areaId, detail.cod_amount, detail.multiplier, detail.extra_bearer, frozen.frozen_courier_fee_base, frozen.frozen_company_profit_base, frozen.frozen_courier_fee, frozen.frozen_office_service, frozen.frozen_company_profit, row.is_exchange ? 1 : 0, 'awaiting_pickup', stamp, batch ? batch.id : null, detail.notes || ''];
+      const area = areaId ? areaById.get(areaId) : null;
+      const frozen = C.freezeFromArea({ multiplier: detail.multiplier, extraBearer: detail.extra_bearer }, C.effectiveAreaPricing(area, merchantId && areaId ? prices.get(merchantId + ':' + areaId) : null));
+      return [detail.code, merchantId, row.customer_name || '', detail.phone, row.address || '', areaId, detail.cod_amount, detail.multiplier, detail.extra_bearer, frozen.frozen_courier_fee_base, frozen.frozen_company_profit_base, frozen.frozen_courier_fee, frozen.frozen_office_service, frozen.frozen_company_profit, row.is_exchange ? 1 : 0, row.allow_open ? 1 : 0, 'awaiting_pickup', stamp, batch ? batch.id : null, detail.notes || ''];
     });
-    created = await bulkInsert('orders', ['code', 'merchant_id', 'customer_name', 'phone', 'address', 'area_id', 'cod_amount', 'multiplier', 'extra_bearer', 'frozen_courier_fee_base', 'frozen_company_profit_base', 'frozen_courier_fee', 'frozen_office_service', 'frozen_company_profit', 'is_exchange', 'custody_status', 'custody_since', 'intake_batch_id', 'notes'], values);
+    created = await bulkInsert('orders', ['code', 'merchant_id', 'customer_name', 'phone', 'address', 'area_id', 'cod_amount', 'multiplier', 'extra_bearer', 'frozen_courier_fee_base', 'frozen_company_profit_base', 'frozen_courier_fee', 'frozen_office_service', 'frozen_company_profit', 'is_exchange', 'allow_open', 'custody_status', 'custody_since', 'intake_batch_id', 'notes'], values);
   });
   const skipped = validation.invalid_count;
   const warnings = validation.rows.flatMap(d => d.warnings.map(w => 'صف ' + d.row + ': ' + w));
@@ -1334,12 +1351,12 @@ async function api(req, res, url) {
           const cloudStatus = ['lost', 'damaged'].includes(o.status) ? o.status : 'withCourier';
           const cloudCustody = o.status === 'lost' ? 'closed' : o.status === 'damaged' ? 'warehouse_return_final' : 'with_courier';
           if (!row) {
-            const id = await DB.insertId('INSERT INTO orders(code,merchant_id,customer_name,phone,address,area_id,cod_amount,status,multiplier,extra_bearer,frozen_courier_fee_base,frozen_company_profit_base,frozen_courier_fee,frozen_office_service,frozen_company_profit,current_trip_id,version,is_exchange,custody_status,custody_since,external_ref,notes,status_reason_code,status_reason_note,incident_type,incident_bearer,incident_amount,incident_note) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-              [o.code, merchantByName.get(o.merchant_name), o.customer_name || '', o.phone || '', o.address || '', areaId, o.cod_amount || 0, cloudStatus, o.multiplier || 1, o.extra_bearer || 'sender', o.frozen_courier_fee_base ?? null, o.frozen_company_profit_base ?? null, o.frozen_courier_fee ?? null, o.frozen_office_service ?? null, o.frozen_company_profit ?? null, tid, o.version || 1, o.is_exchange ? 1 : 0, cloudCustody, custodySqlStamp(), o.external_ref, o.notes || '', o.status_reason_code || '', o.status_reason_note || '', o.incident_type || '', o.incident_bearer || '', o.incident_amount || 0, o.incident_note || '']);
+            const id = await DB.insertId('INSERT INTO orders(code,merchant_id,customer_name,phone,address,area_id,cod_amount,status,multiplier,extra_bearer,frozen_courier_fee_base,frozen_company_profit_base,frozen_courier_fee,frozen_office_service,frozen_company_profit,current_trip_id,version,is_exchange,custody_status,custody_since,external_ref,notes,status_reason_code,status_reason_note,incident_type,incident_bearer,incident_amount,incident_note,allow_open,incident_scope) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+              [o.code, merchantByName.get(o.merchant_name), o.customer_name || '', o.phone || '', o.address || '', areaId, o.cod_amount || 0, cloudStatus, o.multiplier || 1, o.extra_bearer || 'sender', o.frozen_courier_fee_base ?? null, o.frozen_company_profit_base ?? null, o.frozen_courier_fee ?? null, o.frozen_office_service ?? null, o.frozen_company_profit ?? null, tid, o.version || 1, o.is_exchange ? 1 : 0, cloudCustody, custodySqlStamp(), o.external_ref, o.notes || '', o.status_reason_code || '', o.status_reason_note || '', o.incident_type || '', o.incident_bearer || '', o.incident_amount || 0, o.incident_note || '', o.allow_open ? 1 : 0, o.incident_scope || '']);
             row = { id };
           } else {
-            await DB.run('UPDATE orders SET customer_name=?,phone=?,address=?,area_id=?,cod_amount=?,multiplier=?,extra_bearer=?,frozen_courier_fee_base=?,frozen_company_profit_base=?,frozen_courier_fee=?,frozen_office_service=?,frozen_company_profit=?,current_trip_id=?,version=?,is_exchange=?,notes=?,status_reason_code=?,status_reason_note=?,incident_type=?,incident_bearer=?,incident_amount=?,incident_note=?,status=CASE WHEN ? IN (?,?) THEN ? ELSE status END,custody_status=CASE WHEN ? IN (?,?) THEN ? ELSE custody_status END,updated_at=CURRENT_TIMESTAMP WHERE id=?',
-              [o.customer_name || '', o.phone || '', o.address || '', areaId, o.cod_amount || 0, o.multiplier || 1, o.extra_bearer || 'sender', o.frozen_courier_fee_base ?? null, o.frozen_company_profit_base ?? null, o.frozen_courier_fee ?? null, o.frozen_office_service ?? null, o.frozen_company_profit ?? null, tid, o.version || 1, o.is_exchange ? 1 : 0, o.notes || '', o.status_reason_code || '', o.status_reason_note || '', o.incident_type || '', o.incident_bearer || '', o.incident_amount || 0, o.incident_note || '', o.status, 'lost', 'damaged', cloudStatus, o.status, 'lost', 'damaged', cloudCustody, row.id]);
+            await DB.run('UPDATE orders SET customer_name=?,phone=?,address=?,area_id=?,cod_amount=?,multiplier=?,extra_bearer=?,frozen_courier_fee_base=?,frozen_company_profit_base=?,frozen_courier_fee=?,frozen_office_service=?,frozen_company_profit=?,current_trip_id=?,version=?,is_exchange=?,notes=?,status_reason_code=?,status_reason_note=?,incident_type=?,incident_bearer=?,incident_amount=?,incident_note=?,allow_open=?,incident_scope=?,status=CASE WHEN ? IN (?,?) THEN ? ELSE status END,custody_status=CASE WHEN ? IN (?,?) THEN ? ELSE custody_status END,updated_at=CURRENT_TIMESTAMP WHERE id=?',
+              [o.customer_name || '', o.phone || '', o.address || '', areaId, o.cod_amount || 0, o.multiplier || 1, o.extra_bearer || 'sender', o.frozen_courier_fee_base ?? null, o.frozen_company_profit_base ?? null, o.frozen_courier_fee ?? null, o.frozen_office_service ?? null, o.frozen_company_profit ?? null, tid, o.version || 1, o.is_exchange ? 1 : 0, o.notes || '', o.status_reason_code || '', o.status_reason_note || '', o.incident_type || '', o.incident_bearer || '', o.incident_amount || 0, o.incident_note || '', o.allow_open ? 1 : 0, o.incident_scope || '', o.status, 'lost', 'damaged', cloudStatus, o.status, 'lost', 'damaged', cloudCustody, row.id]);
           }
           const link = await DB.get('SELECT id FROM trip_orders WHERE trip_id=? AND order_id=?', [tid, row.id]);
           if (!link) await DB.run('INSERT INTO trip_orders(trip_id,order_id) VALUES(?,?)', [tid, row.id]);
@@ -1924,7 +1941,7 @@ async function api(req, res, url) {
   if (p === '/api/settings' && req.method === 'PUT') {
     if (!requireRole(res, user, ['manager'])) return;
     const b = await readBody(req);
-    for (const k of ['evasion_fee_mode', 'return_charge', 'postponed_policy', 'cash_shortage_policy']) {
+    for (const k of ['evasion_fee_mode', 'return_charge', 'postponed_policy', 'cash_shortage_policy', 'company_name']) {
       if (b[k] !== undefined) await DB.run('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', [k, String(b[k])]);
     }
     await audit(user, 'settings.update', 'settings', '', null, b);
@@ -1955,6 +1972,59 @@ async function api(req, res, url) {
     await audit(user, 'area.update', 'area', area.id, area, b);
     return send(res, 200, { ok: true, area: await DB.get('SELECT * FROM areas WHERE id=?', [area.id]) });
   }
+  /* تسعير راسل×منطقة: خدمة مكتب خاصة وعمولة مندوب اختيارية؛ يتفوق على أسعار المنطقة
+     العامة لحظة تجميد الشحنة (إنشاء/استيراد/تعديل) ولا يمس الشحنات المجمدة القائمة. */
+  if (p === '/api/merchant-area-prices' && req.method === 'GET') {
+    if (!requireRole(res, user, ['office', 'manager'])) return;
+    const rows = await DB.all('SELECT mp.*, m.name merchant_name, a.name area_name FROM merchant_area_prices mp JOIN merchants m ON m.id=mp.merchant_id JOIN areas a ON a.id=mp.area_id ORDER BY m.name, a.name');
+    return send(res, 200, { ok: true, prices: rows });
+  }
+  if (p === '/api/merchant-area-prices' && req.method === 'POST') {
+    if (!requireRole(res, user, ['office', 'manager'])) return;
+    const b = await readBody(req);
+    const merchantId = Number(b.merchant_id); const areaId = Number(b.area_id);
+    if (!merchantId || !(await DB.get('SELECT id FROM merchants WHERE id=?', [merchantId]))) return err(res, 400, 'اختر راسلًا صحيحًا.');
+    if (!areaId || !(await DB.get('SELECT id FROM areas WHERE id=?', [areaId]))) return err(res, 400, 'اختر منطقة صحيحة.');
+    const officeService = C.num(b.office_service);
+    if (!(officeService > 0)) return err(res, 400, 'خدمة المكتب الخاصة يجب أن تكون أكبر من صفر.');
+    const courierFee = (b.courier_fee === null || b.courier_fee === undefined || String(b.courier_fee).trim() === '') ? null : C.num(b.courier_fee);
+    if (courierFee !== null && !(courierFee >= 0)) return err(res, 400, 'عمولة المندوب الخاصة غير صحيحة.');
+    const existing = await DB.get('SELECT * FROM merchant_area_prices WHERE merchant_id=? AND area_id=?', [merchantId, areaId]);
+    let id;
+    if (existing) { await DB.run('UPDATE merchant_area_prices SET office_service=?, courier_fee=? WHERE id=?', [officeService, courierFee, existing.id]); id = existing.id; }
+    else id = await DB.insertId('INSERT INTO merchant_area_prices(merchant_id,area_id,office_service,courier_fee) VALUES(?,?,?,?)', [merchantId, areaId, officeService, courierFee]);
+    await audit(user, 'merchant_area_price.upsert', 'merchant_area_price', id, existing || null, { merchant_id: merchantId, area_id: areaId, office_service: officeService, courier_fee: courierFee });
+    return send(res, 200, { ok: true, id, updated: !!existing });
+  }
+  const priceMatch = p.match(/^\/api\/merchant-area-prices\/(\d+)$/);
+  if (priceMatch && req.method === 'DELETE') {
+    if (!requireRole(res, user, ['office', 'manager'])) return;
+    const row = await DB.get('SELECT * FROM merchant_area_prices WHERE id=?', [Number(priceMatch[1])]);
+    if (!row) return err(res, 404, 'سعر مخصص غير موجود.');
+    await DB.run('DELETE FROM merchant_area_prices WHERE id=?', [row.id]);
+    await audit(user, 'merchant_area_price.delete', 'merchant_area_price', row.id, row, null);
+    return send(res, 200, { ok: true });
+  }
+  /* بيانات بوليصات الشحن لدفعة (محضر استلام أو قائمة شحنات): تُرجع حقول الطباعة فقط. */
+  if (p === '/api/labels' && req.method === 'POST') {
+    if (!requireRole(res, user, ['office', 'manager', 'warehouse'])) return;
+    const b = await readBody(req);
+    const ids = Array.isArray(b.order_ids) ? b.order_ids.map(Number).filter(n => Number.isFinite(n) && n > 0) : [];
+    const codes = Array.isArray(b.codes) ? b.codes.map(c => String(c).trim()).filter(Boolean) : parseCodeList(b.codes || '');
+    if (!ids.length && !codes.length) return err(res, 400, 'اختر شحنات لطباعة بوليصاتها.');
+    if (ids.length + codes.length > 500) return err(res, 400, 'دفعة البوليصات بحد أقصى 500 شحنة.');
+    let rows = [];
+    if (ids.length) rows = rows.concat(await DB.all('SELECT o.*, m.name merchant_name, a.name area_name FROM orders o LEFT JOIN merchants m ON m.id=o.merchant_id LEFT JOIN areas a ON a.id=o.area_id WHERE o.id IN (' + placeholders(ids.length) + ')', ids));
+    if (codes.length) rows = rows.concat(await DB.all('SELECT o.*, m.name merchant_name, a.name area_name FROM orders o LEFT JOIN merchants m ON m.id=o.merchant_id LEFT JOIN areas a ON a.id=o.area_id WHERE o.code IN (' + placeholders(codes.length) + ')', codes));
+    const byId = new Map(rows.map(r => [r.id, r]));
+    const ordered = ids.length ? ids.map(id => byId.get(id)).filter(Boolean) : codes.map(c => rows.find(r => r.code === c)).filter(Boolean);
+    const labels = ordered.map(o => ({
+      id: o.id, code: o.code, merchant_name: o.merchant_name || '', customer_name: o.customer_name || '',
+      phone: o.phone || '', area_name: o.area_name || '', address: o.address || '',
+      cod_amount: C.num(o.cod_amount), is_exchange: !!o.is_exchange, allow_open: !!o.allow_open, notes: o.notes || ''
+    }));
+    return send(res, 200, { ok: true, company_name: (await setting('company_name')) || 'شركة شحن', format: b.format === 'a4' ? 'a4' : 'thermal', labels });
+  }
   if (p === '/api/orders' && req.method === 'POST') {
     if (!requireRole(res, user, ['office', 'manager'])) return;
     const b = await readBody(req);
@@ -1970,11 +2040,11 @@ async function api(req, res, url) {
     const area = b.area_id ? await DB.get('SELECT * FROM areas WHERE id=?', [b.area_id]) : null;
     const multiplier = C.num(b.multiplier) || 1;
     const extraBearer = b.extra_bearer === 'company' ? 'company' : 'sender';
-    const frozen = C.freezeFromArea({ multiplier, extraBearer }, area);
+    const frozen = C.freezeFromArea({ multiplier, extraBearer }, await resolvePricing(b.merchant_id || null, area));
     let photoName = '';
     try { photoName = await resolveOrderPhoto(user, b); } catch (e) { return err(res, 400, e.message); }
-    const id = await DB.insertId('INSERT INTO orders(code,merchant_id,customer_name,phone,address,area_id,cod_amount,multiplier,extra_bearer,frozen_courier_fee_base,frozen_company_profit_base,frozen_courier_fee,frozen_office_service,frozen_company_profit,is_exchange,custody_status,custody_since,notes,order_photo_name) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-      [code, b.merchant_id || null, b.customer_name || '', phoneCheck.phone, b.address || '', b.area_id || null, resolveCodAmount(b, area), multiplier, extraBearer, frozen.frozen_courier_fee_base, frozen.frozen_company_profit_base, frozen.frozen_courier_fee, frozen.frozen_office_service, frozen.frozen_company_profit, b.is_exchange ? 1 : 0, 'awaiting_pickup', custodySqlStamp(), String(b.notes || ''), photoName]);
+    const id = await DB.insertId('INSERT INTO orders(code,merchant_id,customer_name,phone,address,area_id,cod_amount,multiplier,extra_bearer,frozen_courier_fee_base,frozen_company_profit_base,frozen_courier_fee,frozen_office_service,frozen_company_profit,is_exchange,allow_open,custody_status,custody_since,notes,order_photo_name) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+      [code, b.merchant_id || null, b.customer_name || '', phoneCheck.phone, b.address || '', b.area_id || null, resolveCodAmount(b, area), multiplier, extraBearer, frozen.frozen_courier_fee_base, frozen.frozen_company_profit_base, frozen.frozen_courier_fee, frozen.frozen_office_service, frozen.frozen_company_profit, b.is_exchange ? 1 : 0, b.allow_open ? 1 : 0, 'awaiting_pickup', custodySqlStamp(), String(b.notes || ''), photoName]);
     await audit(user, 'order.create', 'order', id, null, { code, order_photo: !!photoName });
     return send(res, 200, { ok: true, id, code });
   }
@@ -2068,8 +2138,11 @@ async function api(req, res, url) {
     const raw = await DB.get('SELECT * FROM orders WHERE id=?', [oid]); if (!raw) return err(res, 404, 'شحنة غير موجودة.');
     const o = await orderRow(raw);
     if (o.settled) return err(res, 400, 'الشحنة مُسوّاة (SETTLED) ولا تُعدّل.');
+    /* حادثة مخزنية: استثناء وحيد من قفل الرحلة المقفولة — طرد بعهدة المخزن فُقد/تلف
+       بعد تقفيلة رحلته؛ يسجلها المدير وحده ما لم تُدرج الشحنة في كشف راسل مقفول. */
+    const warehouseIncident = kind === 'incident' && b.scope === 'warehouse';
     /* منع التعديل الصامت داخل رحلة مقفولة: التصحيح بمسار المدير الموثق فقط (edit-closed). */
-    if (kind !== 'warehouse') {
+    if (kind !== 'warehouse' && !warehouseIncident) {
       const closedTrip = await closedTripOf(oid);
       if (closedTrip) return err(res, 403, 'الشحنة داخل رحلة مقفولة (رقم ' + closedTrip.id + ')؛ التعديل المباشر ممنوع. التصحيح بمسار تعديل الرحلة المقفولة للمدير فقط مع سبب وقيد تسوية.');
     }
@@ -2079,6 +2152,31 @@ async function api(req, res, url) {
       await DB.run('UPDATE orders SET warehouse_received=1, exchange_received=CASE WHEN ? THEN 1 ELSE exchange_received END, custody_status=?, custody_since=?, returned_at=?, version=version+1, updated_at=CURRENT_TIMESTAMP WHERE id=?', [b.exchange || (raw.is_exchange && ['delivered', 'partial'].includes(raw.status)) ? 1 : 0, returnedCustodyFor(raw), custodySqlStamp(), custodySqlStamp(), oid]);
       await audit(user, 'order.warehouse_receive', 'order', oid, null, b);
       return send(res, 200, { ok: true });
+    }
+    if (kind === 'incident' && warehouseIncident) {
+      if (!requireOnlineGate(req, res)) return;
+      if (!requireRole(res, user, ['manager'])) return;
+      const type = String(b.incident_type || b.type || '');
+      const bearer = String(b.incident_bearer || b.bearer || 'company');
+      if (!['lost', 'damaged'].includes(type)) return err(res, 400, 'اختر نوع الحادثة المخزنية: مفقود أو تالف.');
+      if (!['company', 'source'].includes(bearer)) return err(res, 400, 'الحادثة المخزنية تتحملها الشركة (أو المصدر عند تلف من الراسل)؛ لا تُحمّل على المندوب.');
+      if (bearer === 'source' && type !== 'damaged') return err(res, 400, 'تحمل المصدر للتلف فقط؛ المفقود بالمخزن تتحمله الشركة.');
+      const note = String(b.incident_note || b.note || '').trim();
+      if (!note) return err(res, 400, 'ملاحظة الحادثة المخزنية مطلوبة لتوثيق المفقود/التالف.');
+      if (raw.statement_id) return err(res, 400, 'الشحنة مُدرجة في كشف راسل مقفول؛ الحادثة المخزنية لا تُسجل بعد إقفال الكشف.');
+      if (!['warehouse_ready', 'warehouse_postponed', 'warehouse_return_final', 'warehouse_return'].includes(raw.custody_status)) return err(res, 400, 'الحادثة المخزنية للطرود بعهدة المخزن فقط؛ العهدة الحالية: ' + (CUSTODY_LABELS[raw.custody_status] || raw.custody_status) + '.');
+      if (raw.incident_type) {
+        if (raw.incident_scope === 'warehouse' && raw.incident_type === type && raw.incident_bearer === bearer) return send(res, 200, { ok: true, duplicate: true, order: o });
+        return err(res, 400, 'الحادثة مسجلة بالفعل على هذه الشحنة (' + raw.incident_type + ') ولا تُستبدل صامتًا.');
+      }
+      const amount = bearer === 'source' ? 0 : (b.incident_amount == null || b.incident_amount === '' ? C.round2(C.num(raw.cod_amount)) : C.round2(C.num(b.incident_amount)));
+      if (bearer !== 'source' && !(amount > 0)) return err(res, 400, 'مبلغ التعويض يجب أن يكون أكبر من صفر.');
+      /* لا تغيير لحالة الشحنة ولا لقيد المندوب: تقفيلة الرحلة السابقة تبقى كما هي،
+         والتعويض يظهر في كشف الراسل من حقول الحادثة المخزنية وحدها. */
+      await DB.run('UPDATE orders SET custody_status=?, custody_since=?, incident_type=?, incident_bearer=?, incident_amount=?, incident_note=?, incident_by=?, incident_at=?, incident_scope=?, version=version+1, updated_at=CURRENT_TIMESTAMP WHERE id=?',
+        [type === 'lost' ? 'closed' : 'warehouse_return_final', custodySqlStamp(), type, bearer, amount, note, user.name, custodySqlStamp(), 'warehouse', oid]);
+      await audit(user, 'order.warehouse_incident', 'order', oid, { status: raw.status, custody_status: raw.custody_status }, { incident_type: type, incident_bearer: bearer, incident_amount: amount, incident_note: note });
+      return send(res, 200, { ok: true, warehouse_incident: true, order: await orderRow(await DB.get('SELECT * FROM orders WHERE id=?', [oid])) });
     }
     if (kind === 'incident') {
       if (!requireOnlineGate(req, res)) return;
@@ -2115,8 +2213,8 @@ async function api(req, res, url) {
           ledgerId = await DB.insertId('INSERT INTO courier_ledger(courier_user_id,trip_id,amount,reason,order_code,created_by,settled_by_trip_id) VALUES(?,?,?,?,?,?,?)',
             [courierId, link ? link.id : null, amount, (type === 'lost' ? 'تعويض شحنة مفقودة' : 'تعويض شحنة تالفة') + ' — ' + note, raw.code, user.name, link ? link.id : null]);
         }
-        await DB.run('UPDATE orders SET status=?, actual_collected_amount=0, warehouse_received=?, custody_status=?, custody_since=?, returned_at=CASE WHEN ? THEN ? ELSE returned_at END, incident_type=?, incident_bearer=?, incident_amount=?, incident_note=?, incident_by=?, incident_at=?, incident_trip_id=?, incident_courier_user_id=?, incident_ledger_id=?, version=version+1, updated_at=CURRENT_TIMESTAMP WHERE id=?',
-          [type, type === 'damaged' ? 1 : 0, type === 'damaged' ? 'warehouse_return_final' : 'closed', custodySqlStamp(), type === 'damaged' ? 1 : 0, custodySqlStamp(), type, bearer, amount, note, user.name, custodySqlStamp(), link ? link.id : null, courierId, ledgerId, oid]);
+        await DB.run('UPDATE orders SET status=?, actual_collected_amount=0, warehouse_received=?, custody_status=?, custody_since=?, returned_at=CASE WHEN ? THEN ? ELSE returned_at END, incident_type=?, incident_bearer=?, incident_amount=?, incident_note=?, incident_by=?, incident_at=?, incident_scope=?, incident_trip_id=?, incident_courier_user_id=?, incident_ledger_id=?, version=version+1, updated_at=CURRENT_TIMESTAMP WHERE id=?',
+          [type, type === 'damaged' ? 1 : 0, type === 'damaged' ? 'warehouse_return_final' : 'closed', custodySqlStamp(), type === 'damaged' ? 1 : 0, custodySqlStamp(), type, bearer, amount, note, user.name, custodySqlStamp(), 'courier', link ? link.id : null, courierId, ledgerId, oid]);
         if (link) await DB.run('UPDATE trip_orders SET result_status=? WHERE trip_id=? AND order_id=?', [type, link.id, oid]);
       });
       await audit(user, 'order.incident', 'order', oid, { status: raw.status }, { incident_type: type, incident_bearer: bearer, incident_amount: amount, incident_note: note, ledger_id: ledgerId, courier_user_id: courierId });
@@ -2131,17 +2229,18 @@ async function api(req, res, url) {
         phone = phoneCheck.phone;
       }
       const newAreaId = b.area_id !== undefined ? (b.area_id || null) : raw.area_id;
+      const newMerchantId = b.merchant_id !== undefined ? (b.merchant_id || null) : raw.merchant_id;
       const newMultiplier = b.multiplier !== undefined ? (C.num(b.multiplier) || 1) : raw.multiplier;
       const newBearer = b.extra_bearer !== undefined ? (b.extra_bearer === 'company' ? 'company' : 'sender') : raw.extra_bearer;
-      /* تعديل المنطقة/المعامل/متحمل الزيادة يعيد تجميد الأسعار من المنطقة الجديدة لحظة التعديل؛
-         أي تعديل آخر لا يمس القيم المجمدة. */
-      const moneyTouched = Number(newAreaId || 0) !== Number(raw.area_id || 0) || Number(newMultiplier) !== Number(raw.multiplier) || newBearer !== raw.extra_bearer;
+      /* تعديل الراسل/المنطقة/المعامل/متحمل الزيادة يعيد تجميد الأسعار لحظة التعديل
+         (السعر المخصص للراسل في المنطقة يتفوق على العام)؛ أي تعديل آخر لا يمس القيم المجمدة. */
+      const moneyTouched = Number(newAreaId || 0) !== Number(raw.area_id || 0) || Number(newMerchantId || 0) !== Number(raw.merchant_id || 0) || Number(newMultiplier) !== Number(raw.multiplier) || newBearer !== raw.extra_bearer;
       const frozen = moneyTouched
-        ? C.freezeFromArea({ multiplier: newMultiplier, extraBearer: newBearer }, newAreaId ? await DB.get('SELECT * FROM areas WHERE id=?', [newAreaId]) : null)
+        ? C.freezeFromArea({ multiplier: newMultiplier, extraBearer: newBearer }, await resolvePricing(newMerchantId, newAreaId ? await DB.get('SELECT * FROM areas WHERE id=?', [newAreaId]) : null))
         : { frozen_courier_fee_base: raw.frozen_courier_fee_base, frozen_company_profit_base: raw.frozen_company_profit_base, frozen_courier_fee: raw.frozen_courier_fee, frozen_office_service: raw.frozen_office_service, frozen_company_profit: raw.frozen_company_profit };
       const beforeEdit = { merchant_id: raw.merchant_id, customer_name: raw.customer_name, phone: raw.phone, address: raw.address, notes: raw.notes || '', area_id: raw.area_id, cod_amount: raw.cod_amount, multiplier: raw.multiplier, extra_bearer: raw.extra_bearer, version: raw.version };
-      await DB.run('UPDATE orders SET merchant_id=?, customer_name=?, phone=?, address=?, notes=?, area_id=?, cod_amount=?, actual_collected_amount=CASE WHEN status=? AND ?<>0 THEN ? ELSE actual_collected_amount END, multiplier=?, extra_bearer=?, frozen_courier_fee_base=?, frozen_company_profit_base=?, frozen_courier_fee=?, frozen_office_service=?, frozen_company_profit=?, is_exchange=?, version=version+1, updated_at=CURRENT_TIMESTAMP WHERE id=?',
-        [b.merchant_id !== undefined ? (b.merchant_id || null) : raw.merchant_id,
+      await DB.run('UPDATE orders SET merchant_id=?, customer_name=?, phone=?, address=?, notes=?, area_id=?, cod_amount=?, actual_collected_amount=CASE WHEN status=? AND ?<>0 THEN ? ELSE actual_collected_amount END, multiplier=?, extra_bearer=?, frozen_courier_fee_base=?, frozen_company_profit_base=?, frozen_courier_fee=?, frozen_office_service=?, frozen_company_profit=?, is_exchange=?, allow_open=?, version=version+1, updated_at=CURRENT_TIMESTAMP WHERE id=?',
+        [newMerchantId,
          b.customer_name !== undefined ? String(b.customer_name) : raw.customer_name,
          phone,
          b.address !== undefined ? String(b.address) : raw.address,
@@ -2151,7 +2250,8 @@ async function api(req, res, url) {
          'delivered', b.cod_amount !== undefined ? 1 : 0, b.cod_amount !== undefined ? C.num(b.cod_amount) : raw.cod_amount,
          newMultiplier, newBearer,
          frozen.frozen_courier_fee_base, frozen.frozen_company_profit_base, frozen.frozen_courier_fee, frozen.frozen_office_service, frozen.frozen_company_profit,
-         b.is_exchange !== undefined ? (b.is_exchange ? 1 : 0) : raw.is_exchange, oid]);
+         b.is_exchange !== undefined ? (b.is_exchange ? 1 : 0) : raw.is_exchange,
+         b.allow_open !== undefined ? (b.allow_open ? 1 : 0) : (raw.allow_open || 0), oid]);
       await audit(user, 'order.edit', 'order', oid, beforeEdit, { ...b, refrozen: moneyTouched, version: (raw.version || 1) + 1 }, b.reason || '');
       return send(res, 200, { ok: true, refrozen: moneyTouched, order: await orderRow(await DB.get('SELECT * FROM orders WHERE id=?', [oid])) });
     }
@@ -2447,7 +2547,7 @@ async function api(req, res, url) {
       opening = st.opening_balance;
       rowsRaw = await orderRowsBatch(await DB.all('SELECT * FROM orders WHERE merchant_id=? AND statement_id=? ORDER BY id', [mid, statementId]));
     } else {
-      rowsRaw = await orderRowsBatch(await DB.all("SELECT * FROM orders WHERE merchant_id=? AND (settled_in_trip_id IS NOT NULL OR delivery_channel='office') AND statement_id IS NULL AND status IN ('delivered','partial','evasion','returned','cancelled','lost','damaged') ORDER BY id", [mid]));
+      rowsRaw = await orderRowsBatch(await DB.all("SELECT * FROM orders WHERE merchant_id=? AND (settled_in_trip_id IS NOT NULL OR delivery_channel='office' OR (incident_scope='warehouse' AND incident_type<>'')) AND statement_id IS NULL AND (status IN ('delivered','partial','evasion','returned','cancelled','lost','damaged') OR (incident_scope='warehouse' AND incident_type<>'')) ORDER BY id", [mid]));
     }
     const STATUS_AR = { delivered: 'تم', postponed: 'مؤجل', cancelled: 'لاغي', partial: 'تسليم جزئي', returned: 'مرتجع', evasion: 'تهرب عميل', lost: 'مفقود', damaged: 'تالف', new: 'جديد', withCourier: 'مع المندوب' };
     const detailRows = [['الكود', 'تاريخ الدخول', 'الراسل', 'السعر', 'خدمة مكتب', 'إجمالي', 'الحالة', 'ملاحظات']];
@@ -2507,8 +2607,8 @@ async function api(req, res, url) {
     const mid = Number(stmtMatch[1]); const merchant = await DB.get('SELECT * FROM merchants WHERE id=?', [mid]); if (!merchant) return err(res, 404, 'راسل غير موجود.');
     // الكشف يسوّي الحالات المالية المنتهية فقط؛ المؤجلة تبقى قابلة لإعادة الإرسال ولا تُختم SETTLED.
     // التسليم المكتبي يدخل الكشف كتحصيل مكتبي دون رحلة مندوب.
-    const rowsRaw = await orderRowsBatch(await DB.all("SELECT * FROM orders WHERE merchant_id=? AND (settled_in_trip_id IS NOT NULL OR delivery_channel='office') AND statement_id IS NULL AND status IN ('delivered','partial','evasion','returned','cancelled','lost','damaged') ORDER BY id", [mid]));
-    const rows = rowsRaw.map(o => ({ code: o.code, status: o.status, delivery_channel: o.delivery_channel || 'courier', created_at: o.created_at, cod_amount: o.money.cod_amount, actual_collected_amount: o.money.actual_collected_amount, office_service_fee: o.money.office_charged, multiplier: o.money.multiplier, merchant_net: o.money.merchant_net, status_reason_code: o.status_reason_code || '', status_reason_label: o.status_reason_label || '', status_reason_note: o.status_reason_note || '', notes: orderNotesText(o), incident_type: o.incident_type || '', incident_bearer: o.incident_bearer || '', compensation: o.money.compensation || 0 }));
+    const rowsRaw = await orderRowsBatch(await DB.all("SELECT * FROM orders WHERE merchant_id=? AND (settled_in_trip_id IS NOT NULL OR delivery_channel='office' OR (incident_scope='warehouse' AND incident_type<>'')) AND statement_id IS NULL AND (status IN ('delivered','partial','evasion','returned','cancelled','lost','damaged') OR (incident_scope='warehouse' AND incident_type<>'')) ORDER BY id", [mid]));
+    const rows = rowsRaw.map(o => ({ code: o.code, status: o.status, delivery_channel: o.delivery_channel || 'courier', created_at: o.created_at, cod_amount: o.money.cod_amount, actual_collected_amount: o.money.actual_collected_amount, office_service_fee: o.money.office_charged, multiplier: o.money.multiplier, merchant_net: o.money.merchant_net, status_reason_code: o.status_reason_code || '', status_reason_label: o.status_reason_label || '', status_reason_note: o.status_reason_note || '', notes: orderNotesText(o), incident_type: o.incident_type || '', incident_bearer: o.incident_bearer || '', incident_scope: o.incident_scope || '', compensation: o.money.compensation || 0 }));
     const periodNet = C.round2(rows.reduce((s, r) => s + r.merchant_net, 0));
     const closing = C.round2(merchant.opening_balance + periodNet);
     if (stmtMatch[2] === 'statement') {
