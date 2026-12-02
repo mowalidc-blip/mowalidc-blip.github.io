@@ -1,0 +1,406 @@
+(function (global) {
+  'use strict';
+
+  var STATUSES = {
+    new: 'جديد',
+    withCourier: 'مع المندوب',
+    delivered: 'تم التسليم',
+    partial: 'تسليم جزئي',
+    postponed: 'مؤجل',
+    cancelled: 'لاغي',
+    returned: 'مرتجع',
+    evasion: 'تهرب عميل'
+  };
+
+  function num(value) {
+    if (value === null || value === undefined || value === '') return 0;
+    var n = Number(String(value)
+      .replace(/[٠-٩]/g, function (d) { return '٠١٢٣٤٥٦٧٨٩'.indexOf(d); })
+      .replace(/[۰-۹]/g, function (d) { return '۰۱۲۳۴۵۶۷۸۹'.indexOf(d); })
+      .replace(/٫/g, '.').replace(/٬/g, '').replace(/,/g, '')
+      .replace(/٪/g, '').replace(/%/g, '').trim());
+    return Number.isFinite(n) ? n : 0;
+  }
+
+  function round2(n) { return Math.round((Number(n) + Number.EPSILON) * 100) / 100; }
+
+  function normalizePhone(raw) {
+    var s = String(raw || '').trim();
+    // رقم هاتف رقمي من Excel قد يصل بصيغة علمية؛ يُحوّل لعدد صحيح قبل تجريد غير الأرقام.
+    if (/^[+-]?(\d+\.?\d*|\.\d+)[eE][+-]?\d+$/.test(s)) { var n = Number(s); if (Number.isFinite(n) && Math.abs(n) < 1e15) s = String(Math.round(n)); }
+    var digits = s.replace(/[٠-٩]/g, function (d) { return '٠١٢٣٤٥٦٧٨٩'.indexOf(d); }).replace(/\D/g, '');
+    if (digits.indexOf('0020') === 0) digits = digits.slice(4);
+    else if (digits.indexOf('20') === 0 && digits.length >= 12) digits = digits.slice(2);
+    if (digits.length === 10 && digits.charAt(0) === '1') digits = '0' + digits;
+    return digits;
+  }
+
+  // order: {cod_amount, actual_collected_amount, status, multiplier, extraBearer,
+  //         evasionApproved, is_exchange, exchange_received}
+  // area:  {courier_fee_base, company_profit_base}
+  function computeOrderMoney(order, area) {
+    var cod = round2(num(order.cod_amount));
+    var feeBase = round2(num(area && area.courier_fee_base));
+    var profitBase = round2(num(area && area.company_profit_base));
+    var multiplier = num(order.multiplier) || 1;
+    var bearer = order.extraBearer === 'company' ? 'company' : 'sender';
+
+    var courierFee = round2(feeBase * multiplier);
+    var extra = round2(courierFee - feeBase);
+    var officeServiceFee, companyProfit, warning = '';
+
+    if (bearer === 'sender') {
+      companyProfit = profitBase;
+      officeServiceFee = round2(courierFee + companyProfit);
+    } else {
+      officeServiceFee = round2(feeBase + profitBase);
+      companyProfit = round2(officeServiceFee - courierFee);
+      if (companyProfit < 0) warning = 'ربح الشركة سالب: زيادة معامل المندوب أكبر من ربح الشركة الأساسي.';
+    }
+
+    var status = order.status || 'new';
+    var actualCollected = 0;
+    var courierDue = 0;      // عمولة مستحقة للمندوب الآن
+    var courierPending = 0;  // عمولة معلّقة (تهرب غير معتمد)
+    var officeCharged = 0;   // خدمة مكتب محمّلة على الراسل
+    var companyEarned = 0;
+
+    if (status === 'delivered') {
+      actualCollected = cod;
+      courierDue = courierFee;
+      officeCharged = officeServiceFee;
+      companyEarned = companyProfit;
+    } else if (status === 'partial') {
+      actualCollected = round2(num(order.actual_collected_amount));
+      courierDue = courierFee;
+      officeCharged = officeServiceFee;
+      companyEarned = companyProfit;
+    } else if (status === 'evasion') {
+      actualCollected = 0;
+      if (order.evasionApproved) {
+        courierDue = courierFee;
+        officeCharged = officeServiceFee;
+        companyEarned = companyProfit;
+      } else if (order.evasionRejected) {
+        courierPending = 0;
+      } else {
+        courierPending = courierFee;
+      }
+    }
+
+    var merchantNet = round2(actualCollected - officeCharged);
+
+    return {
+      cod_amount: cod,
+      actual_collected_amount: actualCollected,
+      courier_fee: courierFee,
+      courier_fee_base: feeBase,
+      multiplier: multiplier,
+      multiplier_extra: extra,
+      extra_bearer: bearer,
+      office_service_fee: officeServiceFee,
+      office_charged: round2(officeCharged),
+      company_profit: companyProfit,
+      company_earned: round2(companyEarned),
+      courier_due: round2(courierDue),
+      courier_pending: round2(courierPending),
+      merchant_net: merchantNet,
+      warning: warning
+    };
+  }
+
+  function isParcelAccounted(order) {
+    if (order.status === 'delivered') {
+      if (order.is_exchange) return !!order.exchange_received;
+      return true;
+    }
+    if (order.status === 'partial') {
+      // باقي التسليم الجزئي طرد يجب استلامه بالمخزن مثل المرتجع الكامل.
+      if (!order.warehouse_received) return false;
+      if (order.is_exchange) return !!order.exchange_received;
+      return true;
+    }
+    return !!order.warehouse_received;
+  }
+
+  // طرود يجب أن تظهر في جرد المخزن عند التقفيلة.
+  function warehouseParcels(orders) {
+    return orders.filter(function (o) {
+      if (o.status === 'returned' || o.status === 'postponed' || o.status === 'evasion' || o.status === 'cancelled') return true;
+      if (o.status === 'partial') return true; // باقي الجزئي
+      if (o.is_exchange && o.status === 'delivered') return true; // الطرد البديل
+      return false;
+    }).map(function (o) { return o.code || o.id || ''; });
+  }
+
+  var ROLES = { courier: 'مندوب', followup: 'متابعة', office: 'محاسب/أمين مخزن', manager: 'مدير' };
+
+  function isSettled(order) { return !!(order && (order.settled || order.settlementStatus === 'SETTLED')); }
+
+  function tripStatus(trip) {
+    if (!trip) return 'active';
+    if (trip.status) return trip.status;
+    return trip.closed ? 'closed' : 'active';
+  }
+
+  function courierFrozen(trip) { var s = tripStatus(trip); return s === 'awaiting_close' || s === 'closed'; }
+
+  // خطوة 1: المندوب يطلب التقفيلة فتتجمد رحلته.
+  function requestTripClose(trip, orders, user, at) {
+    if (!trip) return { ok: false, error: 'لا رحلة.' };
+    if (tripStatus(trip) !== 'active') return { ok: false, error: 'الرحلة ليست نشطة.' };
+    trip.status = 'awaiting_close';
+    trip.closeRequestedBy = user || '';
+    trip.closeRequestedAt = at || new Date().toISOString();
+    return { ok: true, summary: tripClosing(orders || []) };
+  }
+
+  // خطوة 2: المكتب يؤكد استلام الطرود والكاش ويغلق نهائيًا.
+  function confirmTripClose(trip, orders, role, user, at) {
+    if (!trip) return { ok: false, error: 'لا رحلة.' };
+    if (role !== 'office' && role !== 'manager') return { ok: false, error: 'الإغلاق النهائي صلاحية المكتب/المدير فقط.' };
+    if (tripStatus(trip) !== 'awaiting_close') return { ok: false, error: 'الرحلة ليست بانتظار التقفيلة.' };
+    var r = tripClosing(orders || []);
+    if (r.pendingEvasions && r.pendingEvasions.length) {
+      return { ok: false, error: 'يوجد ' + r.pendingEvasions.length + ' طلب تهرب بانتظار قرار المتابعة (' + r.pendingEvasions.join(', ') + '). الإغلاق النهائي ممنوع حتى تُحسم كل طلبات التهرب.', summary: r };
+    }
+    if (!r.canClose) return { ok: false, error: 'طرود غير مسجلة بالمخزن: ' + r.parcelsMissing.join(', '), summary: r };
+    trip.status = 'closed';
+    trip.closed = true;
+    trip.closedAt = at || new Date().toISOString();
+    trip.closedBy = user || '';
+    trip.editCount = trip.editCount || 0;
+    trip.treasuryDiffTotal = trip.treasuryDiffTotal || 0;
+    return { ok: true, summary: r };
+  }
+
+  // تعديل رحلة مقفولة: مدير فقط + سبب إلزامي + منع الشحنات المُسوّاة + فرق خزنة.
+  function applyClosedTripEdit(trip, order, patch, opts) {
+    opts = opts || {};
+    if (!trip || tripStatus(trip) !== 'closed') return { ok: false, error: 'الرحلة ليست مقفولة.' };
+    if (opts.role !== 'manager') return { ok: false, error: 'تعديل الرحلة المقفولة صلاحية مدير فقط.' };
+    if (!String(opts.reason || '').trim()) return { ok: false, error: 'سبب التعديل إلزامي.' };
+    if (isSettled(order)) return { ok: false, error: 'الشحنة مُدرجة في كشف راسل مغلق/مصروف (SETTLED) ولا تُعدّل.' };
+    var orders = opts.orders || [order];
+    var beforeRemit = tripClosing(orders).courierRemitToOffice;
+    var before = JSON.stringify({ status: order.status, cod_amount: order.cod_amount, actual_collected_amount: order.actual_collected_amount, multiplier: order.multiplier, extraBearer: order.extraBearer, evasionApproved: !!order.evasionApproved });
+    Object.assign(order, patch || {});
+    if (order.status === 'delivered') order.actual_collected_amount = round2(num(order.cod_amount));
+    var after = JSON.stringify({ status: order.status, cod_amount: order.cod_amount, actual_collected_amount: order.actual_collected_amount, multiplier: order.multiplier, extraBearer: order.extraBearer, evasionApproved: !!order.evasionApproved });
+    var afterRemit = tripClosing(orders).courierRemitToOffice;
+    var diff = round2(afterRemit - beforeRemit); // موجب: على المندوب توريد أكثر للمكتب
+    trip.editedAfterClose = true;
+    trip.editCount = (trip.editCount || 0) + 1;
+    trip.lastEditedAt = opts.at || new Date().toISOString();
+    trip.lastEditedBy = opts.user || '';
+    trip.lastEditReason = String(opts.reason).trim();
+    trip.lastTreasuryDiff = diff;
+    trip.treasuryDiffTotal = round2((trip.treasuryDiffTotal || 0) + diff);
+    return {
+      ok: true, treasuryDiff: diff,
+      treasuryDiffLabel: diff > 0 ? ('على المندوب ' + diff) : (diff < 0 ? ('للمندوب ' + round2(-diff)) : 'لا فرق خزنة'),
+      audit: { user: opts.user || '', time: trip.lastEditedAt, reason: trip.lastEditReason, before: before, after: after, orderCode: order.code || '' }
+    };
+  }
+
+  // تعديل سعر البوليصة: مكتب/مدير فقط، وليس للشحنات المُسوّاة.
+  function editCodAmount(order, newCod, role) {
+    if (role !== 'office' && role !== 'manager') return { ok: false, error: 'تعديل سعر البوليصة صلاحية المكتب/المدير فقط.' };
+    if (isSettled(order)) return { ok: false, error: 'الشحنة مُسوّاة (SETTLED) ولا تُعدّل.' };
+    order.cod_amount = round2(num(newCod));
+    if (order.status === 'delivered') order.actual_collected_amount = order.cod_amount;
+    return { ok: true, cod_amount: order.cod_amount, actual_collected_amount: order.actual_collected_amount };
+  }
+
+  // التسليم الجزئي: محصل فعلي + وصف/صورة الجزء المرتجع إلزاميان.
+  function applyPartial(order, data) {
+    data = data || {};
+    if (data.actual_collected_amount === undefined || data.actual_collected_amount === null || data.actual_collected_amount === '') return { ok: false, error: 'المحصل فعليًا إلزامي في التسليم الجزئي.' };
+    if (!String(data.returnedPartDesc || '').trim() && !String(data.returnedPartPhoto || '').trim()) return { ok: false, error: 'وصف أو صورة الجزء المرتجع إلزامي.' };
+    if (isSettled(order)) return { ok: false, error: 'الشحنة مُسوّاة (SETTLED) ولا تُعدّل.' };
+    order.status = 'partial';
+    order.actual_collected_amount = round2(num(data.actual_collected_amount));
+    order.partialReturnedDesc = String(data.returnedPartDesc || '').trim();
+    order.partialReturnedPhoto = String(data.returnedPartPhoto || '').trim();
+    order.warehouse_received = false; // الباقي بانتظار استلام المخزن
+    return { ok: true };
+  }
+
+  // قرار المتابعة على التهرب: اعتماد أو رفض (الرفض = مؤجل/مرتجع بلا عمولة).
+  function evasionDecision(order, decision, user, at, rejectTarget) {
+    if (!order || order.status !== 'evasion') return { ok: false, error: 'الشحنة ليست حالة تهرب.' };
+    order.evasionReviewedBy = user || '';
+    order.evasionReviewedAt = at || new Date().toISOString();
+    if (decision === 'approve') {
+      order.evasionApproved = true; order.evasionRejected = false;
+      return { ok: true, status: 'evasion' };
+    }
+    order.evasionApproved = false; order.evasionRejected = true;
+    order.status = rejectTarget === 'returned' ? 'returned' : 'postponed';
+    if (order.status === 'postponed') order.postponeCount = (order.postponeCount || 0) + 1;
+    return { ok: true, status: order.status };
+  }
+
+  // إغلاق كشف راسل: يثبّت شحناته SETTLED، ويعالج الرصيد السالب.
+  function closeStatement(sender, orders, opts) {
+    opts = opts || {};
+    var opening = round2(num(opts.openingBalance != null ? opts.openingBalance : (sender && sender.openingBalance)));
+    var rows = merchantStatementRows(orders || []);
+    var periodNet = round2(rows.reduce(function (s, r) { return s + r.merchant_net; }, 0));
+    var closing = round2(opening + periodNet);
+    var nextOpening = closing, collection = 0;
+    if (closing < 0) {
+      if (opts.negativeAction === 'collect') { collection = round2(-closing); nextOpening = 0; }
+      else nextOpening = closing; // ترحيل كرصيد افتتاحي سالب
+    }
+    var statementId = opts.statementId || ('ST-' + Date.now().toString(36));
+    (orders || []).forEach(function (o) { o.settled = true; o.settlementStatus = 'SETTLED'; o.statementId = statementId; });
+    if (sender) sender.openingBalance = nextOpening;
+    return { statementId: statementId, openingBalance: opening, periodNet: periodNet, closingBalance: closing, nextOpeningBalance: nextOpening, collectionFromSender: collection, rows: rows };
+  }
+
+  function isPendingEvasion(order) {
+    return !!order && order.status === 'evasion' && !order.evasionApproved && !order.evasionRejected;
+  }
+
+  function pendingEvasionCodes(orders) {
+    return (orders || []).filter(isPendingEvasion).map(function (o) { return o.code || o.id || ''; });
+  }
+
+  // رصيد المندوب: موجب = على المندوب للمكتب، سالب = للمندوب على المكتب.
+  function courierOpenBalance(entries, courierId) {
+    return round2((entries || []).filter(function (e) { return e.courierId === courierId && !e.settledByTripId; })
+      .reduce(function (s, e) { return s + num(e.amount); }, 0));
+  }
+
+  function postTreasuryDiff(entries, trip, diff, opts) {
+    opts = opts || {};
+    var amount = round2(num(diff));
+    var entry = {
+      id: opts.id || ('led-' + Date.now().toString(36)),
+      courierId: opts.courierId || (trip && trip.courierId) || '',
+      tripId: trip ? trip.id : '',
+      amount: amount,
+      reason: opts.reason || '',
+      orderCode: opts.orderCode || '',
+      by: opts.by || '',
+      time: opts.at || new Date().toISOString(),
+      settledByTripId: ''
+    };
+    entry.balanceAfter = round2(courierOpenBalance(entries, entry.courierId) + amount);
+    entries.push(entry);
+    return entry;
+  }
+
+  // يطبّق الرصيد المفتوح على تقفيلة رحلة لاحقة ويعلّم القيود مُسوّاة بها.
+  function settleCourierBalance(entries, courierId, tripId) {
+    var applied = courierOpenBalance(entries, courierId);
+    (entries || []).forEach(function (e) {
+      if (e.courierId === courierId && !e.settledByTripId) e.settledByTripId = tripId || '';
+    });
+    return applied;
+  }
+
+  // orders: [{...order, area}] — returns dual closing summary; does not mutate.
+  // opts.openingCourierBalance: رصيد مندوب سابق (موجب على المندوب) يدخل في المطلوب توريده.
+  function tripClosing(orders, opts) {
+    opts = opts || {};
+    var openingCourierBalance = round2(num(opts.openingCourierBalance));
+    var cashCollected = 0, courierDue = 0, courierPending = 0, companyEarned = 0;
+    var parcelsMissing = [];
+    var pendingEvasions = pendingEvasionCodes(orders);
+    var bySender = {};
+
+    orders.forEach(function (o) {
+      var m = computeOrderMoney(o, o.area);
+      cashCollected += m.actual_collected_amount;
+      courierDue += m.courier_due;
+      courierPending += m.courier_pending;
+      companyEarned += m.company_earned;
+      if (!isParcelAccounted(o)) parcelsMissing.push(o.code || o.id || '');
+      var key = o.senderId || o.senderName || 'غير محدد';
+      if (!bySender[key]) bySender[key] = { sender: key, orders: 0, cod: 0, collected: 0, officeCharged: 0, merchantNet: 0 };
+      bySender[key].orders += 1;
+      bySender[key].cod = round2(bySender[key].cod + m.cod_amount);
+      bySender[key].collected = round2(bySender[key].collected + m.actual_collected_amount);
+      bySender[key].officeCharged = round2(bySender[key].officeCharged + m.office_charged);
+      bySender[key].merchantNet = round2(bySender[key].merchantNet + m.merchant_net);
+    });
+
+    var remitBeforeBalance = round2(cashCollected - courierDue);
+    return {
+      totalOrders: orders.length,
+      cashCollected: round2(cashCollected),
+      courierDue: round2(courierDue),
+      courierPending: round2(courierPending),
+      courierRemitBeforeBalance: remitBeforeBalance,
+      openingCourierBalance: openingCourierBalance,
+      courierRemitToOffice: round2(remitBeforeBalance + openingCourierBalance),
+      companyEarned: round2(companyEarned),
+      parcelsMissing: parcelsMissing,
+      pendingEvasions: pendingEvasions,
+      canClose: parcelsMissing.length === 0 && pendingEvasions.length === 0,
+      bySender: Object.keys(bySender).map(function (k) { return bySender[k]; })
+    };
+  }
+
+  // الرحلة المغلقة قابلة للتعديل، لكن التعديل يُعلَّم بوضوح ولا يمر صامتًا.
+  function markTripEditedAfterClose(trip, user, at) {
+    if (!trip) return trip;
+    if (trip.closed) {
+      trip.editedAfterClose = true;
+      trip.lastEditedAt = at || new Date().toISOString();
+      trip.lastEditedBy = user || '';
+      trip.editCount = (trip.editCount || 0) + 1;
+    }
+    return trip;
+  }
+
+  function tripEditBadge(trip) {
+    if (!trip || !trip.editedAfterClose) return '';
+    var diff = trip.lastTreasuryDiff != null ? (' | فرق الخزنة: ' + (trip.lastTreasuryDiff > 0 ? 'على المندوب ' + trip.lastTreasuryDiff : (trip.lastTreasuryDiff < 0 ? 'للمندوب ' + round2(-trip.lastTreasuryDiff) : '0'))) : '';
+    return 'عُدّلت بعد الإغلاق (' + (trip.editCount || 0) + ' تعديل) — آخر تعديل ' + (trip.lastEditedAt || '') + ' بواسطة ' + (trip.lastEditedBy || '') + (trip.lastEditReason ? ' | السبب: ' + trip.lastEditReason : '') + diff;
+  }
+
+  function merchantStatementRows(orders) {
+    return orders.map(function (o) {
+      var m = computeOrderMoney(o, o.area);
+      return {
+        code: o.code || '',
+        status: STATUSES[o.status] || o.status || '',
+        cod_amount: m.cod_amount,
+        actual_collected_amount: m.actual_collected_amount,
+        office_service_fee: m.office_charged,
+        multiplier: m.multiplier,
+        extra_bearer: m.extra_bearer === 'company' ? 'الشركة' : 'الراسل',
+        merchant_net: m.merchant_net
+      };
+    });
+  }
+
+  function findDuplicates(orders) {
+    var byCode = {}, byPhone = {}, dupCodes = [], dupPhones = [];
+    orders.forEach(function (o) {
+      var code = String(o.code || '').trim();
+      var phone = normalizePhone(o.phone);
+      if (code) { if (byCode[code]) dupCodes.push(code); byCode[code] = true; }
+      if (phone) { if (byPhone[phone]) dupPhones.push(phone); byPhone[phone] = true; }
+    });
+    return { dupCodes: dupCodes, dupPhones: dupPhones };
+  }
+
+  var api = {
+    STATUSES: STATUSES, ROLES: ROLES, num: num, round2: round2, normalizePhone: normalizePhone,
+    computeOrderMoney: computeOrderMoney, isParcelAccounted: isParcelAccounted, warehouseParcels: warehouseParcels,
+    tripClosing: tripClosing, markTripEditedAfterClose: markTripEditedAfterClose, tripEditBadge: tripEditBadge,
+    merchantStatementRows: merchantStatementRows, findDuplicates: findDuplicates,
+    isSettled: isSettled, tripStatus: tripStatus, courierFrozen: courierFrozen,
+    requestTripClose: requestTripClose, confirmTripClose: confirmTripClose,
+    applyClosedTripEdit: applyClosedTripEdit, editCodAmount: editCodAmount,
+    applyPartial: applyPartial, evasionDecision: evasionDecision, closeStatement: closeStatement,
+    isPendingEvasion: isPendingEvasion, pendingEvasionCodes: pendingEvasionCodes,
+    courierOpenBalance: courierOpenBalance, postTreasuryDiff: postTreasuryDiff, settleCourierBalance: settleCourierBalance
+  };
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+  global.ShippingCalc = api;
+})(typeof window !== 'undefined' ? window : globalThis);
