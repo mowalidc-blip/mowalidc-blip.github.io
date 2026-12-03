@@ -11,7 +11,7 @@
   "scripts": {
     "backup": "node scripts/backup.js",
     "start": "node server.js",
-    "test": "node tests/calculations.test.js && node tests/server.test.js && node tests/round4.test.js && node tests/round5.test.js && node tests/stabilization.test.js && node tests/scale.test.js && node tests/hybrid.test.js && node tests/round7.test.js && node tests/session.test.js && node tests/users.test.js && node tests/launch-blockers.test.js && node tests/display-flow.test.js && node tests/round8.test.js && node tests/prelaunch.test.js && node tests/aggregate-trips.test.js && node tests/postgres.test.js"
+    "test": "node tests/calculations.test.js && node tests/server.test.js && node tests/round4.test.js && node tests/round5.test.js && node tests/stabilization.test.js && node tests/scale.test.js && node tests/hybrid.test.js && node tests/round7.test.js && node tests/session.test.js && node tests/users.test.js && node tests/launch-blockers.test.js && node tests/display-flow.test.js && node tests/round8.test.js && node tests/prelaunch.test.js && node tests/aggregate-trips.test.js && node tests/warehouse-autoload.test.js && node tests/postgres.test.js"
   },
   "version": "4.0.0"
 }

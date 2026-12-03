@@ -467,25 +467,52 @@ async function tripCourierOrders(tripCourierId, opts) {
 
 /* ---------- أمين المخزن: طرود عائدة فقط، بلا أسعار ---------- */
 const WAREHOUSE_RETURN_STATUSES = ['returned', 'postponed', 'partial', 'evasion', 'cancelled'];
-const WAREHOUSE_SQL = "(settled=0 AND (status IN ('returned','postponed','partial','evasion','cancelled') OR (status='delivered' AND is_exchange=1)))";
-const WAREHOUSE_PENDING_SQL = "(settled=0 AND ((status IN ('returned','postponed','partial','evasion','cancelled') AND warehouse_received=0) OR (status IN ('delivered','partial') AND is_exchange=1 AND exchange_received=0)))";
-function isWarehousePending(o) {
+/* شرط واحد لعدّاد المخزن وقائمة المرتجعات: عهدة عائدة فعليًا من قسم مندوب ولم تُستلم بعد.
+   يشمل نتيجة عودة مسجلة، أو قسمًا بانتظار التقفيلة عاد بطرده للمكتب، ولا يعتمد على حالة الرحلة القديمة. */
+const WAREHOUSE_PENDING_SQL = `(settled=0 AND (
+  (status IN ('delivered','partial') AND is_exchange=1 AND exchange_received=0)
+  OR (custody_status='with_courier' AND (
+    (status IN ('returned','postponed','partial','evasion','cancelled') AND warehouse_received=0)
+    OR (warehouse_received=0 AND EXISTS (
+      SELECT 1 FROM trip_orders t JOIN trip_couriers tc ON tc.id=t.trip_courier_id
+      WHERE t.order_id=orders.id AND tc.status='awaiting_close' AND COALESCE(t.result_status,'')<>'transferred_out'
+    ))
+  ))
+))`;
+const WAREHOUSE_SQL = WAREHOUSE_PENDING_SQL;
+function isWarehousePending(o, sectionStatus) {
   if (!o || o.settled) return false;
   // جزئي + طرد مقابل طرد: يظل معلقًا حتى يُستلم الباقي والطرد البديل معًا، فلا طريق مسدود.
   if (o.status === 'partial') return !o.warehouse_received || (!!o.is_exchange && !o.exchange_received);
-  if (WAREHOUSE_RETURN_STATUSES.includes(o.status)) return !o.warehouse_received;
   if (o.status === 'delivered' && o.is_exchange) return !o.exchange_received;
-  return false;
+  if (o.custody_status !== 'with_courier') return false;
+  if (WAREHOUSE_RETURN_STATUSES.includes(o.status)) return !o.warehouse_received;
+  return sectionStatus === 'awaiting_close' && !o.warehouse_received;
 }
-function warehouseOrderView(o, areaById, merchantById) {
+async function warehouseSectionStatuses(ids) {
+  const map = new Map();
+  const list = [...new Set((ids || []).map(Number).filter(n => Number.isFinite(n) && n > 0))];
+  for (let i = 0; i < list.length; i += 400) {
+    const chunk = list.slice(i, i + 400);
+    const rows = await DB.all(`SELECT t.order_id, t.trip_courier_id, tc.status section_status
+      FROM trip_orders t JOIN trip_couriers tc ON tc.id=t.trip_courier_id
+      WHERE t.order_id IN (${placeholders(chunk.length)}) AND COALESCE(t.result_status,'')<>'transferred_out'
+      ORDER BY t.id`, chunk);
+    rows.forEach(r => map.set(Number(r.order_id), { trip_courier_id: r.trip_courier_id, section_status: r.section_status }));
+  }
+  return map;
+}
+function warehouseOrderView(o, areaById, merchantById, sectionInfo) {
   const area = o.area_id ? areaById.get(o.area_id) : null;
   const merchant = o.merchant_id ? merchantById.get(o.merchant_id) : null;
+  const sectionStatus = sectionInfo ? sectionInfo.section_status : '';
   return {
     id: o.id, code: o.code, merchant_id: o.merchant_id, merchant_name: merchant ? merchant.name : '',
     customer_name: o.customer_name, phone: o.phone, address: o.address, area_id: o.area_id,
     area: area ? { id: area.id, name: area.name } : null,
     status: o.status, is_exchange: !!o.is_exchange, exchange_received: !!o.exchange_received,
-    warehouse_received: !!o.warehouse_received, warehouse_pending: isWarehousePending(o),
+    trip_courier_id: sectionInfo ? sectionInfo.trip_courier_id : null, section_status: sectionStatus,
+    warehouse_received: !!o.warehouse_received, warehouse_pending: isWarehousePending(o, sectionStatus),
     ...custodyViewFields(o),
     notes: o.notes || '', status_reason_code: o.status_reason_code || '', status_reason_label: C.statusReasonLabel(o.status_reason_code), status_reason_note: o.status_reason_note || '',
     incident_type: o.incident_type || '', incident_bearer: o.incident_bearer || '', incident_note: o.incident_note || '',
@@ -494,10 +521,14 @@ function warehouseOrderView(o, areaById, merchantById) {
 }
 async function warehouseRowsBatch(rows) {
   if (!rows.length) return [];
-  const [areas, merchants] = await Promise.all([DB.all('SELECT id,name FROM areas ORDER BY id'), DB.all('SELECT id,name FROM merchants ORDER BY id')]);
+  const [areas, merchants, sections] = await Promise.all([
+    DB.all('SELECT id,name FROM areas ORDER BY id'),
+    DB.all('SELECT id,name FROM merchants ORDER BY id'),
+    warehouseSectionStatuses(rows.map(o => o.id))
+  ]);
   const areaById = new Map(areas.map(a => [a.id, a]));
   const merchantById = new Map(merchants.map(m => [m.id, m]));
-  return rows.map(o => warehouseOrderView(o, areaById, merchantById));
+  return rows.map(o => warehouseOrderView(o, areaById, merchantById, sections.get(Number(o.id))));
 }
 
 /* ---------- العهدة المكانية: أين الطرد فعليًا الآن؟ ----------
@@ -1230,7 +1261,9 @@ async function applyOfficeWarehouse(user, payload) {
   const raw = await DB.get('SELECT * FROM orders WHERE id=?', [oid]);
   if (!raw) return { status: 'conflict', reason: 'شحنة غير موجودة على السيرفر.' };
   if (raw.settled) return { status: 'conflict', reason: 'الشحنة مُسوّاة ماليًا على السيرفر.' };
-  if (!isWarehousePending(raw)) return { status: 'applied', result: { order_id: oid, duplicate: true } };
+  const sectionInfo = (await warehouseSectionStatuses([oid])).get(oid);
+  if (!isWarehousePending(raw, sectionInfo && sectionInfo.section_status)) return { status: 'applied', result: { order_id: oid, duplicate: true } };
+  if (raw.status === 'withCourier' || raw.status === 'new') return { status: 'conflict', reason: 'سجّل حالة الشحنة أولًا قبل تأكيد استلامها بالمخزن.' };
   await DB.run('UPDATE orders SET warehouse_received=1, exchange_received=CASE WHEN ? THEN 1 ELSE exchange_received END, custody_status=?, custody_since=?, returned_at=?, version=version+1, updated_at=CURRENT_TIMESTAMP WHERE id=?', [payload.exchange || (raw.is_exchange && ['delivered', 'partial'].includes(raw.status)) ? 1 : 0, returnedCustodyFor(raw), custodySqlStamp(), custodySqlStamp(), oid]);
   await audit(user, 'sync.warehouse_receive', 'order', oid, null, { exchange: !!payload.exchange });
   return { status: 'applied', result: { order_id: oid } };
@@ -1971,6 +2004,7 @@ async function api(req, res, url) {
     }
     const byCode = new Map(rows.map(r => [String(r.code), r]));
     const byId = new Map(rows.map(r => [r.id, r]));
+    const sectionByOrder = await warehouseSectionStatuses(rows.map(r => r.id));
     const results = [];
     const intakeIds = [];
     const postponedIds = [];
@@ -1980,14 +2014,16 @@ async function api(req, res, url) {
       if (!o) { results.push({ key, result: 'error', message: 'كود غير موجود في النظام.' }); return; }
       if (o.settled && o.custody_status === 'closed') { results.push({ key, code: o.code, result: 'error', message: 'الشحنة مقفولة ومُسوّاة.' }); return; }
       const isIntake = o.custody_status === 'awaiting_pickup';
-      const isReturn = isWarehousePending(o);
+      const sectionInfo = sectionByOrder.get(Number(o.id));
+      const isReturn = isWarehousePending(o, sectionInfo && sectionInfo.section_status);
       if ((mode === 'intake' || mode === 'auto') && isIntake) { intakeIds.push(o.id); results.push({ key, code: o.code, result: 'received_intake', message: 'استُلمت من الراسل وأصبحت جاهزة للتوزيع.' }); return; }
+      if ((mode === 'return' || mode === 'auto') && isReturn && (o.status === 'withCourier' || o.status === 'new')) { results.push({ key, code: o.code, result: 'error', message: 'سجّل حالة الشحنة أولًا قبل تأكيد استلامها بالمخزن.' }); return; }
       if ((mode === 'return' || mode === 'auto') && isReturn) {
         if (o.status === 'postponed') { postponedIds.push(o.id); results.push({ key, code: o.code, result: 'received_return', message: 'استُلم المؤجل بالمخزن لإعادة التوزيع.' }); }
         else { finalIds.push(o.id); results.push({ key, code: o.code, result: 'received_return', message: 'استُلم المرتجع النهائي بالمخزن بانتظار الراسل.' }); }
         return;
       }
-      if (o.custody_status === 'warehouse_ready' || o.custody_status === 'warehouse_postponed' || o.custody_status === 'warehouse_return_final' || o.custody_status === 'warehouse_return' || (o.warehouse_received && !isWarehousePending(o))) {
+      if (o.custody_status === 'warehouse_ready' || o.custody_status === 'warehouse_postponed' || o.custody_status === 'warehouse_return_final' || o.custody_status === 'warehouse_return' || (o.warehouse_received && !isWarehousePending(o, sectionInfo && sectionInfo.section_status))) {
         results.push({ key, code: o.code, result: 'duplicate', message: 'مستلمة من قبل؛ لم يتغير شيء.' }); return;
       }
       results.push({ key, code: o.code, result: 'error', message: 'العهدة الحالية لا تقبل هذا الاستلام: ' + (CUSTODY_LABELS[o.custody_status] || o.custody_status) + '.' });
@@ -2438,7 +2474,9 @@ async function api(req, res, url) {
     }
     if (kind === 'warehouse') {
       if (!requireRole(res, user, ['warehouse', 'manager'])) return;
-      if (!isWarehousePending(raw)) return send(res, 200, { ok: true, duplicate: true, warehouse_received: !!raw.warehouse_received, exchange_received: !!raw.exchange_received });
+      const sectionInfo = (await warehouseSectionStatuses([oid])).get(oid);
+      if (!isWarehousePending(raw, sectionInfo && sectionInfo.section_status)) return send(res, 200, { ok: true, duplicate: true, warehouse_received: !!raw.warehouse_received, exchange_received: !!raw.exchange_received });
+      if (raw.status === 'withCourier' || raw.status === 'new') return err(res, 400, 'سجّل حالة الشحنة أولًا قبل تأكيد استلامها بالمخزن.');
       await DB.run('UPDATE orders SET warehouse_received=1, exchange_received=CASE WHEN ? THEN 1 ELSE exchange_received END, custody_status=?, custody_since=?, returned_at=?, version=version+1, updated_at=CURRENT_TIMESTAMP WHERE id=?', [b.exchange || (raw.is_exchange && ['delivered', 'partial'].includes(raw.status)) ? 1 : 0, returnedCustodyFor(raw), custodySqlStamp(), custodySqlStamp(), oid]);
       await audit(user, 'order.warehouse_receive', 'order', oid, null, b);
       return send(res, 200, { ok: true });
@@ -2603,7 +2641,7 @@ async function api(req, res, url) {
       return send(res, 200, { ok: true, delivery_channel: 'office' });
     }
     const collected = st === 'delivered' ? raw.cod_amount : 0;
-    const custody = st === 'delivered' && !raw.is_exchange ? 'closed' : 'with_courier';
+    const custody = st === 'delivered' && !raw.is_exchange ? 'closed' : (link ? 'with_courier' : raw.custody_status);
     await DB.run('UPDATE orders SET status=?, actual_collected_amount=?, delivery_channel=CASE WHEN ?=? THEN ? ELSE delivery_channel END, warehouse_received=CASE WHEN ? IN (?,?) THEN 0 ELSE warehouse_received END, postpone_count=postpone_count+CASE WHEN ?=? THEN 1 ELSE 0 END, current_trip_id=CASE WHEN ?=? THEN NULL ELSE current_trip_id END, current_trip_courier_id=CASE WHEN ?=? THEN NULL ELSE current_trip_courier_id END, custody_status=?, custody_since=?, status_reason_code=?, status_reason_note=?, status_reason_at=?, status_reason_by=?, version=version+1, updated_at=CURRENT_TIMESTAMP WHERE id=?',
       [st, collected, st, 'delivered', 'courier', st, 'postponed', 'returned', (st === 'postponed' && raw.status !== 'postponed') ? 1 : 0, 1, st, 'postponed', st, 'postponed', custody, custodySqlStamp(), reasonCheck.code, reasonCheck.note, reasonCheck.at, reasonCheck.by, oid]);
     if (link) await DB.run('UPDATE trip_orders SET result_status=? WHERE id=?', [st, link.trip_order_id]);

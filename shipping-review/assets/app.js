@@ -55,6 +55,9 @@ let whIntake = [];
 let whAlerts = null;
 let whReturnsCursor = null;
 let whIntakeCursor = null;
+let whReturnsTotal = 0;
+let whIntakeTotal = 0;
+let visibleRefreshPromise = null;
 let followupData = null;
 let hybridStatus = null;
 let auditPage = 1;
@@ -393,14 +396,15 @@ function compressImage(file) {
   });
 }
 
-async function syncQueue(silent) {
-  if (sessionExpired) { await refreshPendingCount(); if (!silent) toast('انتهت الجلسة. سجل الدخول لاستئناف المزامنة.', true); return; }
+async function syncQueue(silent, opts) {
+  opts = opts || {};
+  if (sessionExpired) { await refreshPendingCount(); if (!silent) toast('انتهت الجلسة. سجل الدخول لاستئناف المزامنة.', true); return { done: 0, exceptions: 0, pending: pendingSyncCount }; }
   let photos = [], events = [];
   try { photos = await IDB.all('photos'); events = await IDB.all('outbox'); } catch (e) {}
   pendingSyncCount = photos.length + events.length;
   updateSyncBadge(pendingSyncCount);
-  if (!photos.length && !events.length) { if (!silent) toast('لا توجد عناصر معلقة للمزامنة.'); return; }
-  if (!navigator.onLine) { if (!silent) toast('غير متصل. العناصر محفوظة على الجهاز وستُزامن عند عودة الاتصال.', true); return; }
+  if (!photos.length && !events.length) { if (!silent) toast('لا توجد عناصر معلقة للمزامنة.'); return { done: 0, exceptions: 0, pending: 0 }; }
+  if (!navigator.onLine) { if (!silent) toast('غير متصل. العناصر محفوظة على الجهاز وستُزامن عند عودة الاتصال.', true); return { done: 0, exceptions: 0, pending: pendingSyncCount }; }
   try {
     for (const ph of photos) {
       const up = await ApiClient.post('/api/sync/photos', { client_photo_id: ph.client_photo_id, data_url: ph.data_url });
@@ -419,12 +423,14 @@ async function syncQueue(silent) {
       }
     }
     await refreshPendingCount();
-    if (done || exceptions) { toast('اكتملت المزامنة: ' + done + ' حركة' + (exceptions ? '، و' + exceptions + ' استثناء يحتاج مراجعة المكتب' : '') + '.'); await load(); }
+    if (done || exceptions) { toast('اكتملت المزامنة: ' + done + ' حركة' + (exceptions ? '، و' + exceptions + ' استثناء يحتاج مراجعة المكتب' : '') + '.'); if (!opts.skipLoad) await load(); }
     else if (!silent) toast('تعذرت المزامنة. العناصر ما زالت محفوظة على الجهاز.', true);
+    return { done, exceptions, pending: pendingSyncCount };
   } catch (e) {
     await refreshPendingCount();
     if (e.status === 401) handleSessionExpired();
     else if (!silent) toast('تعذرت المزامنة. العناصر محفوظة على الجهاز: ' + e.message, true);
+    return { done: 0, exceptions: 0, pending: pendingSyncCount };
   }
 }
 function updateSyncBadge(pending) {
@@ -471,12 +477,22 @@ async function fetchTrips() {
   S.pending_custody = r.pending_custody || [];
   rebuildIndexes();
 }
+function routeListKeys(route) {
+  const keysByRoute = { dashboard: ['dashboard'], orders: ['orders', 'exceptions', 'audit'], trips: ['trips'], warehouse: ['warehouse'], followup: ['followup'], courier: ['courier'], settings: ['users'] };
+  return keysByRoute[route] || [];
+}
+function beginRouteLoad(route) {
+  const keys = routeListKeys(route);
+  if (navigator.onLine && !sessionExpired) keys.forEach(k => setListState(k, 'loading'));
+  if (S && route === currentRoute) renderRouteSections(route);
+  return keys;
+}
 async function loadRouteData(route) {
   if (!S || !navigator.onLine || sessionExpired) return;
-  const keysByRoute = { dashboard: ['dashboard'], orders: ['orders', 'exceptions', 'audit'], trips: ['trips'], warehouse: ['warehouse'], followup: ['followup'], courier: ['courier'], settings: ['users'] };
-  const keys = keysByRoute[route] || [];
-  keys.forEach(k => setListState(k, 'loading'));
+  const keys = beginRouteLoad(route);
   try {
+    await syncQueue(true, { skipLoad: true });
+    if (!S || !navigator.onLine || sessionExpired) return;
     if (route === 'dashboard' && ['manager', 'office'].includes(S.user.role)) {
       const [t, a] = await Promise.all([
         ApiClient.get('/api/trips?status=awaiting_close&limit=4'),
@@ -497,8 +513,8 @@ async function loadRouteData(route) {
         ApiClient.get('/api/warehouse/queue?mode=returns&limit=50'),
         ApiClient.get('/api/warehouse/queue?mode=intake&limit=50')
       ]);
-      whReturns = ret.orders || []; whReturnsCursor = ret.next_cursor;
-      whIntake = intk.orders || []; whIntakeCursor = intk.next_cursor;
+      whReturns = ret.orders || []; whReturnsCursor = ret.next_cursor; whReturnsTotal = ret.total || whReturns.length;
+      whIntake = intk.orders || []; whIntakeCursor = intk.next_cursor; whIntakeTotal = intk.total || whIntake.length;
       whAlerts = ret.alerts || intk.alerts || null;
       S.orders = whReturns.concat(whIntake);
       rebuildIndexes();
@@ -598,9 +614,13 @@ async function load() {
     if (!S.orders) S = normalizeBoot(S);
     toast('وضع عدم الاتصال: تُعرض بيانات آخر مزامنة محفوظة على الجهاز.', true);
   }
+  beginRouteLoad(currentRoute);
+  render({ skipFetch: true });
   await loadMerchantAreaPrices();
   await loadRouteData(currentRoute);
-  render();
+  renderRouteSections(currentRoute);
+  refreshPendingCount();
+  refreshActionStates();
   startLocalEvents();
 }
 function handleSessionExpired() {
@@ -675,9 +695,13 @@ function tripSectionOf(trip, sectionId) { return trip ? (trip.sections || []).fi
 function courierName(id) { const c = indexes.couriers.get(Number(id)); return c ? c.name : '—'; }
 function orderById(id) { return indexes.orders.get(Number(id)) || null; }
 function needsWarehouse(order) {
-  if (!order) return false;
+  if (!order || order.settled) return false;
   if (order.status === 'partial') return !order.warehouse_received || (order.is_exchange && !order.exchange_received);
-  return (['returned', 'postponed', 'evasion', 'cancelled'].includes(order.status) && !order.warehouse_received) || (order.is_exchange && order.status === 'delivered' && !order.exchange_received);
+  if (order.is_exchange && order.status === 'delivered') return !order.exchange_received;
+  if (order.custody_status !== 'with_courier') return false;
+  if (['returned', 'postponed', 'evasion', 'cancelled'].includes(order.status)) return !order.warehouse_received;
+  const sectionStatus = order.section_status || (order.current_trip && order.current_trip.section_status) || '';
+  return sectionStatus === 'awaiting_close' && !order.warehouse_received;
 }
 function canReceiveWarehouse() { return !!S && ['warehouse', 'manager'].includes(S.user.role); }
 function warehouseCategory(order) {
@@ -730,6 +754,7 @@ function showRoute(route, opts) {
   $('#backBtn').disabled = route === home && !navStack.length;
   $('#backBtn').textContent = route === home ? 'الصفحة الرئيسية' : 'رجوع';
   renderTabs();
+  if (!opts.skipFetch) beginRouteLoad(route);
   renderRouteSections(route);
   if (!opts.skipFetch) loadRouteData(route).then(() => renderRouteSections(route));
   if (!opts.keepScroll) window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -759,14 +784,16 @@ function refreshActionStates() {
   $$('[data-ev-approve],[data-ev-reject],[data-resolve-ex],[data-resolve-ex-courier],[data-editclosed]').forEach(b => { b.disabled = blocked; b.title = blocked ? 'هذا الإجراء يحتاج اتصالًا وجلسة نشطة.' : ''; });
 }
 
-function render() {
+function render(opts) {
+  opts = opts || {};
   if (!S) return;
   rebuildIndexes();
   const u = S.user;
   $('#userLine').textContent = u.name + ' — ' + (ROLES[u.role] || 'مستخدم');
   if (!allowedRoutes().includes(currentRoute)) currentRoute = homeRoute();
+  if (!opts.skipFetch) beginRouteLoad(currentRoute);
   showRoute(currentRoute, { keepScroll: true, skipFetch: true });
-  loadRouteData(currentRoute).then(() => renderRouteSections(currentRoute));
+  if (!opts.skipFetch) loadRouteData(currentRoute).then(() => renderRouteSections(currentRoute));
   refreshPendingCount();
   refreshActionStates();
 }
@@ -1663,7 +1690,7 @@ function renderWarehouse() {
   $$('[data-wh-filter]').forEach(b => b.onclick = () => { warehouseFilter = b.dataset.whFilter; renderWarehouse(); });
   const q = ($('#warehouseSearch').value || '').trim().toLowerCase();
   const list = pending.filter(o => (warehouseFilter === 'all' || warehouseCategory(o) === warehouseFilter) && (!q || orderSearchText(o).includes(q)));
-  $('#warehouseCount').textContent = 'بانتظار الاستلام من الرواسل: ' + whIntake.length + ' — طرود راجعة: ' + pending.length;
+  $('#warehouseCount').textContent = 'بانتظار الاستلام من الرواسل: ' + (whIntakeTotal || whIntake.length) + ' — طرود راجعة: ' + (whReturnsTotal || pending.length);
   const whGuard = listGuardHtml('warehouse', 'جاري تحميل قوائم المخزن…', 'تعذر تحميل قوائم المخزن');
   const intakeBox = $('#intakeList');
   if (intakeBox) {
@@ -1679,7 +1706,7 @@ function renderWarehouse() {
       (o.status === 'partial' && o.partial_desc ? '<p>وصف الجزء الراجع: ' + esc(o.partial_desc) + '</p>' : '') +
       (o.is_exchange && o.status === 'delivered' ? '<p>المطلوب استلام الطرد البديل من العميل.</p>' : '') +
       '<p class="muted">تاريخ الشحنة: ' + esc(fmtDate(o.created_at)) + '</p>' +
-      (canReceiveWarehouse() ? '<div class="card-actions"><button type="button" class="primary big" data-wh-receive="' + o.id + '" data-ex="' + (o.is_exchange && o.status === 'delivered' ? 1 : 0) + '">تأكيد استلام الطرد</button></div>' : '<p class="muted">تأكيد الاستلام صلاحية أمين المخزن أو المدير.</p>') + '</article>';
+      (o.status === 'withCourier' ? '<p class="warn">قسم المندوب بانتظار التقفيلة؛ سجّل حالة الشحنة أولًا ثم أكّد استلامها بالمخزن.</p>' : canReceiveWarehouse() ? '<div class="card-actions"><button type="button" class="primary big" data-wh-receive="' + o.id + '" data-ex="' + (o.is_exchange && o.status === 'delivered' ? 1 : 0) + '">تأكيد استلام الطرد</button></div>' : '<p class="muted">تأكيد الاستلام صلاحية أمين المخزن أو المدير.</p>') + '</article>';
   }).join('') : emptyState('لا توجد طرود راجعة بانتظار الاستلام', 'عند تسجيل مرتجع أو مؤجل أو باقي جزئي أو بديل ستظهر الطرود هنا لتأكيد استلامها بالمخزن.');
   $$('[data-wh-receive]', listBox).forEach(b => b.onclick = () => confirmWarehouseReceipt(Number(b.dataset.whReceive), b.dataset.ex === '1', b));
   preserveSelectValue($('#handoverSender'), (S.merchants || []).map(m => '<option value="' + m.id + '">' + esc(m.name) + '</option>').join(''));
@@ -2733,9 +2760,18 @@ function bindEvents() {
   };
 }
 
+function refreshOnVisible() {
+  if (!S || !sessionActive || sessionExpired || !navigator.onLine || document.visibilityState === 'hidden') return null;
+  if (visibleRefreshPromise) return visibleRefreshPromise;
+  beginRouteLoad(currentRoute);
+  visibleRefreshPromise = load().catch(() => {}).finally(() => { visibleRefreshPromise = null; });
+  return visibleRefreshPromise;
+}
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && S && navigator.onLine && !sessionExpired) { load().then(() => syncQueue(true)).catch(() => {}); }
+  if (document.visibilityState === 'visible') refreshOnVisible();
 });
+window.addEventListener('focus', refreshOnVisible);
+window.addEventListener('pageshow', refreshOnVisible);
 
 if ('serviceWorker' in navigator) {
   let swReloaded = false;
