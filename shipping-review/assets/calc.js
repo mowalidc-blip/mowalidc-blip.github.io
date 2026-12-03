@@ -31,12 +31,23 @@
     unclear_address: 'عنوان غير واضح',
     other: 'أخرى'
   };
+  /* أسباب تحويل مؤجل بالمخزن إلى مرتجع نهائي للراسل: قرار متابعة/مكتب بعد
+     استنفاد إعادة التوزيع، منفصلة عن أسباب التأجيل والمرتجع الميدانية. */
+  var RETURN_CONVERSION_REASONS = {
+    sender_request: 'بطلب من الراسل',
+    customer_cancelled_followup: 'العميل ألغى أثناء المتابعة',
+    attempts_exhausted: 'استنفاد محاولات التوصيل',
+    other: 'أخرى'
+  };
   var STATUS_REASONS = {
     no_answer: 'لا يرد',
     phone_off: 'هاتف مغلق',
     customer_postpone: 'تأجيل بطلب العميل',
     refused: 'رفض استلام',
     unclear_address: 'عنوان غير واضح',
+    sender_request: 'بطلب من الراسل',
+    customer_cancelled_followup: 'العميل ألغى أثناء المتابعة',
+    attempts_exhausted: 'استنفاد محاولات التوصيل',
     other: 'أخرى'
   };
   function reasonsForStatus(status) { return status === 'returned' ? RETURN_REASONS : POSTPONE_REASONS; }
@@ -49,6 +60,16 @@
     if (!allowed[code]) {
       var labels = Object.keys(allowed).map(function (k) { return allowed[k]; }).join('، ');
       return { ok: false, error: 'اختر سبب ' + (status === 'postponed' ? 'التأجيل' : 'المرتجع') + ' صراحة: ' + labels + '.' };
+    }
+    if (code === 'other' && !note) return { ok: false, error: 'سبب «أخرى» يحتاج ملاحظة توضيحية.' };
+    return { ok: true, code: code, note: note };
+  }
+  function validateReturnConversionReason(reasonCode, reasonNote) {
+    var code = String(reasonCode || '').trim();
+    var note = String(reasonNote || '').trim();
+    if (!RETURN_CONVERSION_REASONS[code]) {
+      var labels = Object.keys(RETURN_CONVERSION_REASONS).map(function (k) { return RETURN_CONVERSION_REASONS[k]; }).join('، ');
+      return { ok: false, error: 'اختر سبب إرجاع المؤجل للراسل صراحة: ' + labels + '.' };
     }
     if (code === 'other' && !note) return { ok: false, error: 'سبب «أخرى» يحتاج ملاحظة توضيحية.' };
     return { ok: true, code: code, note: note };
@@ -651,7 +672,7 @@
   }
 
   var api = {
-    STATUSES: STATUSES, STATUS_REASONS: STATUS_REASONS, POSTPONE_REASONS: POSTPONE_REASONS, RETURN_REASONS: RETURN_REASONS, reasonsForStatus: reasonsForStatus, statusReasonLabel: statusReasonLabel, validateStatusReason: validateStatusReason,
+    STATUSES: STATUSES, STATUS_REASONS: STATUS_REASONS, POSTPONE_REASONS: POSTPONE_REASONS, RETURN_REASONS: RETURN_REASONS, RETURN_CONVERSION_REASONS: RETURN_CONVERSION_REASONS, reasonsForStatus: reasonsForStatus, statusReasonLabel: statusReasonLabel, validateStatusReason: validateStatusReason, validateReturnConversionReason: validateReturnConversionReason,
     ROLES: ROLES, num: num, round2: round2, normalizePhone: normalizePhone,
     shouldIgnoreScan: shouldIgnoreScan, freezeFromArea: freezeFromArea, effectiveAreaPricing: effectiveAreaPricing,
     code128Values: code128Values, code128Modules: code128Modules, code128Svg: code128Svg,

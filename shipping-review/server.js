@@ -308,7 +308,14 @@ function moneyWithSettings(o, settings) {
     // المعادلة مقفولة: المحصل = صافي الراسل + عمولة المندوب + ربح الشركة.
     m.company_earned = C.round2(m.office_charged - m.courier_due);
   }
-  if (o.status === 'returned' && settings.return_charge === 'charged' && o.incident_scope !== 'warehouse') {
+  if (o.status === 'returned' && o.return_snapshot) {
+    /* مؤجل حُوّل لمرتجع نهائي من المخزن: اللقطة وقت التحويل هي المرجع لا سياسة
+       اليوم؛ عمولة المندوب صفر دائمًا (تقفيلته لا تُفتح)، والرسم إن وجد للشركة. */
+    m.courier_due = 0;
+    m.office_charged = o.return_snapshot === 'charged' ? m.office_service_fee : 0;
+    m.company_earned = o.return_snapshot === 'charged' ? m.company_profit : 0;
+    m.merchant_net = C.round2(0 - m.office_charged);
+  } else if (o.status === 'returned' && settings.return_charge === 'charged' && o.incident_scope !== 'warehouse') {
     m.courier_due = m.courier_fee; m.office_charged = m.office_service_fee; m.company_earned = m.company_profit; m.merchant_net = C.round2(0 - m.office_charged);
   }
   return m;
@@ -335,6 +342,39 @@ function reasonFieldsOf(payload, user) {
   const v = statusReasonOf(payload);
   if (!v.ok) return v;
   return { ok: true, code: v.code, note: v.note, at: custodySqlStamp(), by: user ? user.name : '' };
+}
+/* تحويل مؤجل بالمخزن إلى مرتجع نهائي للراسل: قرار متابعة/مكتب/مدير على orders
+   فقط؛ سطور الرحلة وقسم المندوب التاريخية لا تُمس، ويُسمح بعد تقفيلة القسم
+   كاستثناء عهدة مخزن. المحاسبة لقطة وقت التحويل: مجاني يجمّد الكل بصفر، وبشحن
+   تبقى خدمة المكتب المجمدة رسمًا للشركة بعمولة مندوب صفر فتبقى المعادلة مقفولة. */
+async function convertPostponedToReturn(user, raw, reasonCode, reasonNote) {
+  const v = C.validateReturnConversionReason(reasonCode, reasonNote);
+  if (!v.ok) return { error: v.error, code: 400 };
+  if (!raw) return { error: 'شحنة غير موجودة.', code: 404 };
+  if (raw.status !== 'postponed') return { error: 'التحويل للمؤجلات فقط؛ حالة الشحنة الحالية: ' + (C.STATUSES[raw.status] || raw.status) + '.', code: 400 };
+  if (raw.current_trip_courier_id || await activeTripLink(raw.id)) return { error: 'الشحنة خرجت في رحلة نشطة حاليًا — اسحبها من الرحلة أولًا', code: 400 };
+  if (raw.custody_status !== 'warehouse_postponed') return { error: 'التحويل لمؤجل بعهدة المخزن فقط؛ العهدة الحالية: ' + (CUSTODY_LABELS[raw.custody_status] || raw.custody_status) + '.', code: 400 };
+  if (raw.statement_id || raw.settled) return { error: 'الشحنة مُدرجة في كشف راسل مقفول ولا تُحوّل بعده.', code: 400 };
+  if (raw.incident_type) return { error: 'على الشحنة حادثة مسجلة (' + (raw.incident_type === 'lost' ? 'مفقود' : 'تالف') + ')؛ الحادثة تحسم مصيرها ولا تُحوّل لمرتجع.', code: 400 };
+  const settings = await settingsMap();
+  const snapshot = settings.return_charge === 'charged' ? 'charged' : 'free';
+  const area = raw.area_id ? await DB.get('SELECT * FROM areas WHERE id=?', [raw.area_id]) : null;
+  const officeFee = snapshot === 'charged' ? C.computeOrderMoney(raw, area).office_service_fee : 0;
+  const stamp = custodySqlStamp();
+  await DB.run(`UPDATE orders SET status='returned', custody_status='warehouse_return_final', custody_since=?, returned_at=?,
+    actual_collected_amount=0, return_snapshot=?,
+    frozen_courier_fee_base=0, frozen_company_profit_base=?, frozen_courier_fee=0, frozen_office_service=?, frozen_company_profit=?,
+    status_reason_code=?, status_reason_note=?, status_reason_at=?, status_reason_by=?, version=version+1, updated_at=CURRENT_TIMESTAMP
+    WHERE id=? AND status='postponed' AND custody_status='warehouse_postponed' AND statement_id IS NULL`,
+    [stamp, stamp, snapshot, officeFee, officeFee, officeFee, v.code, v.note, stamp, user.name, raw.id]);
+  const fresh = await DB.get('SELECT * FROM orders WHERE id=?', [raw.id]);
+  if (!fresh || fresh.status !== 'returned' || fresh.return_snapshot !== snapshot) return { error: 'تغيرت حالة الشحنة أثناء التحويل؛ حدّث القائمة وحاول مجددًا.', code: 409 };
+  await audit(user, 'order.return_conversion', 'order', raw.id,
+    { status: raw.status, custody_status: raw.custody_status, frozen_office_service: raw.frozen_office_service, frozen_courier_fee: raw.frozen_courier_fee, frozen_company_profit: raw.frozen_company_profit },
+    { status: 'returned', custody_status: 'warehouse_return_final', return_snapshot: snapshot, office_charged: officeFee, status_reason_code: v.code, status_reason_note: v.note },
+    (C.statusReasonLabel(v.code) || v.code) + (v.note ? ' — ' + v.note : ''));
+  broadcastLocal('warehouse.return_conversion', { order_id: raw.id, code: raw.code, by: user.name });
+  return { ok: true, snapshot, office_charged: officeFee, order: await orderRow(fresh) };
 }
 /* حالة العرض في كشف الراسل: الحادثة المخزنية تظهر مفقود/تالف دون تغيير حالة الشحنة الداخلية. */
 function statementDisplayStatus(o) {
@@ -423,7 +463,7 @@ async function orderRowsBatch(rows) {
       order_photo_name: o.order_photo_name || '', order_photo_path: o.order_photo_name ? '/api/photos/' + o.order_photo_name : '',
       incident_type: o.incident_type || '', incident_bearer: o.incident_bearer || '', incident_amount: C.num(o.incident_amount),
       incident_note: o.incident_note || '', incident_by: o.incident_by || '', incident_at: o.incident_at || '',
-      incident_scope: o.incident_scope || '', allow_open: !!o.allow_open,
+      incident_scope: o.incident_scope || '', allow_open: !!o.allow_open, return_snapshot: o.return_snapshot || '',
       incident_trip_id: o.incident_trip_id || null, incident_courier_user_id: o.incident_courier_user_id || null, incident_ledger_id: o.incident_ledger_id || null,
       partial_desc: o.partial_desc, partial_photo: o.partial_photo, settled: !!o.settled, settled_in_trip_id: o.settled_in_trip_id,
       statement_id: o.statement_id, version: o.version || 1, ...custodyViewFields(o), area: area ? { id: area.id, name: area.name, courier_fee_base: area.courier_fee_base, company_profit_base: area.company_profit_base, default_cod_amount: area.default_cod_amount || 0 } : null,
@@ -2486,7 +2526,7 @@ async function api(req, res, url) {
     return send(res, 200, { ok: true, id });
   }
 
-  const orderMatch = p.match(/^\/api\/orders\/(\d+)\/(status|warehouse|cod|partial|edit|incident|transfer-custody)$/);
+  const orderMatch = p.match(/^\/api\/orders\/(\d+)\/(status|warehouse|cod|partial|edit|incident|transfer-custody|return-to-sender)$/);
   if (orderMatch && req.method === 'POST') {
     const oid = Number(orderMatch[1]); const kind = orderMatch[2]; const b = await readBody(req);
     const raw = await DB.get('SELECT * FROM orders WHERE id=?', [oid]); if (!raw) return err(res, 404, 'شحنة غير موجودة.');
@@ -2495,8 +2535,11 @@ async function api(req, res, url) {
     /* حادثة مخزنية: استثناء وحيد من قفل الرحلة المقفولة — طرد بعهدة المخزن فُقد/تلف
        بعد تقفيلة رحلته؛ يسجلها المدير وحده ما لم تُدرج الشحنة في كشف راسل مقفول. */
     const warehouseIncident = kind === 'incident' && b.scope === 'warehouse';
+    /* تحويل المؤجل لمرتجع نهائي استثناء عهدة مخزن كالحادثة المخزنية: يعمل بعد
+       تقفيلة قسم المندوب دون مساس بسطور الرحلة أو كاش القسم. */
+    const returnConversion = kind === 'return-to-sender';
     /* منع التعديل الصامت داخل رحلة مقفولة: التصحيح بمسار المدير الموثق فقط (edit-closed). */
-    if (kind !== 'warehouse' && !warehouseIncident) {
+    if (kind !== 'warehouse' && !warehouseIncident && !returnConversion) {
       const closedTrip = await closedTripOf(oid);
       if (closedTrip) return err(res, 403, 'الشحنة داخل قسم مندوب مقفول في رحلة رقم ' + closedTrip.trip_id + '؛ التعديل المباشر ممنوع. التصحيح بمسار تعديل القسم المقفول للمدير فقط مع سبب وقيد تسوية.');
     }
@@ -2508,6 +2551,13 @@ async function api(req, res, url) {
       await DB.run('UPDATE orders SET warehouse_received=1, exchange_received=CASE WHEN ? THEN 1 ELSE exchange_received END, custody_status=?, custody_since=?, returned_at=?, version=version+1, updated_at=CURRENT_TIMESTAMP WHERE id=?', [b.exchange || (raw.is_exchange && ['delivered', 'partial'].includes(raw.status)) ? 1 : 0, returnedCustodyFor(raw), custodySqlStamp(), custodySqlStamp(), oid]);
       await audit(user, 'order.warehouse_receive', 'order', oid, null, b);
       return send(res, 200, { ok: true });
+    }
+    if (kind === 'return-to-sender') {
+      if (!requireOnlineGate(req, res)) return;
+      if (!requireRole(res, user, ['followup', 'office', 'manager'])) return;
+      const r = await convertPostponedToReturn(user, raw, b.status_reason_code || b.reason_code || '', b.status_reason_note || b.reason_note || b.note || '');
+      if (r.error) return err(res, r.code || 400, r.error);
+      return send(res, 200, { ok: true, return_snapshot: r.snapshot, office_charged: r.office_charged, order: r.order });
     }
     if (kind === 'transfer-custody') {
       if (!requireRole(res, user, ['office', 'manager', 'followup'])) return;
@@ -2717,6 +2767,30 @@ async function api(req, res, url) {
     await storeIdempotent(scope, idemKey, user, hash, response);
     await audit(user, 'evasion.decision', 'evasion', ev.id, null, b);
     return send(res, 200, response);
+  }
+  /* تحويل جماعي لمؤجلات بالمخزن إلى مرتجع نهائي: محدد صريح أو مؤجلات راسل،
+     بنتيجة مستقلة لكل شحنة حتى لا يبتلع فشل واحدة نجاح الباقي. */
+  if (p === '/api/orders/return-to-sender-bulk' && req.method === 'POST') {
+    if (!requireOnlineGate(req, res)) return;
+    if (!requireRole(res, user, ['followup', 'office', 'manager'])) return;
+    const b = await readBody(req);
+    const v = C.validateReturnConversionReason(b.status_reason_code || b.reason_code || '', b.status_reason_note || b.reason_note || b.note || '');
+    if (!v.ok) return err(res, 400, v.error);
+    let ids = Array.isArray(b.order_ids) ? b.order_ids.map(Number).filter(n => Number.isFinite(n) && n > 0) : [];
+    const merchantId = Number(b.merchant_id) || 0;
+    if (!ids.length && merchantId) {
+      ids = (await DB.all("SELECT id FROM orders WHERE merchant_id=? AND status='postponed' AND custody_status='warehouse_postponed' ORDER BY id LIMIT 2000", [merchantId])).map(r => r.id);
+    }
+    ids = [...new Set(ids)].slice(0, 2000);
+    if (!ids.length) return err(res, 400, 'اختر شحنة مؤجلة واحدة على الأقل أو راسلًا له مؤجلات بالمخزن.');
+    const results = [];
+    for (const id of ids) {
+      const raw = await DB.get('SELECT * FROM orders WHERE id=?', [id]);
+      if (!raw) { results.push({ id, code: '', ok: false, error: 'شحنة غير موجودة.' }); continue; }
+      const r = await convertPostponedToReturn(user, raw, v.code, v.note);
+      results.push(r.error ? { id, code: raw.code, ok: false, error: r.error } : { id, code: raw.code, ok: true, return_snapshot: r.snapshot, office_charged: r.office_charged });
+    }
+    return send(res, 200, { ok: true, converted: results.filter(r => r.ok).length, failed: results.filter(r => !r.ok).length, results });
   }
   /* إسناد جماعي بطلب واحد: تحديد متعدد أو أكواد ملصوقة، لرحلة قائمة أو رحلة جديدة. */
   if (p === '/api/orders/bulk-assign' && req.method === 'POST') {
@@ -2974,7 +3048,7 @@ async function api(req, res, url) {
       opening = st.opening_balance;
       rowsRaw = await orderRowsBatch(await DB.all('SELECT * FROM orders WHERE merchant_id=? AND statement_id=? ORDER BY id', [mid, statementId]));
     } else {
-      rowsRaw = await orderRowsBatch(await DB.all("SELECT * FROM orders WHERE merchant_id=? AND ((settled_in_trip_id IS NOT NULL OR settled_in_trip_courier_id IS NOT NULL) OR delivery_channel='office' OR (incident_scope='warehouse' AND incident_type<>'')) AND statement_id IS NULL AND (status IN ('delivered','partial','evasion','returned','cancelled','lost','damaged') OR (incident_scope='warehouse' AND incident_type<>'')) ORDER BY id", [mid]));
+      rowsRaw = await orderRowsBatch(await DB.all("SELECT * FROM orders WHERE merchant_id=? AND ((settled_in_trip_id IS NOT NULL OR settled_in_trip_courier_id IS NOT NULL) OR delivery_channel='office' OR (incident_scope='warehouse' AND incident_type<>'') OR COALESCE(return_snapshot,'')<>'') AND statement_id IS NULL AND (status IN ('delivered','partial','evasion','returned','cancelled','lost','damaged') OR (incident_scope='warehouse' AND incident_type<>'')) ORDER BY id", [mid]));
     }
     const STATUS_AR = { delivered: 'تم', postponed: 'مؤجل', cancelled: 'لاغي', partial: 'تسليم جزئي', returned: 'مرتجع', evasion: 'تهرب عميل', lost: 'مفقود', damaged: 'تالف', new: 'جديد', withCourier: 'مع المندوب' };
     const detailRows = [['الكود', 'تاريخ الدخول', 'الراسل', 'السعر', 'خدمة مكتب', 'إجمالي', 'الحالة', 'ملاحظات']];
@@ -3034,7 +3108,7 @@ async function api(req, res, url) {
     const mid = Number(stmtMatch[1]); const merchant = await DB.get('SELECT * FROM merchants WHERE id=?', [mid]); if (!merchant) return err(res, 404, 'راسل غير موجود.');
     // الكشف يسوّي الحالات المالية المنتهية فقط؛ المؤجلة تبقى قابلة لإعادة الإرسال ولا تُختم SETTLED.
     // التسليم المكتبي يدخل الكشف كتحصيل مكتبي دون رحلة مندوب.
-    const rowsRaw = await orderRowsBatch(await DB.all("SELECT * FROM orders WHERE merchant_id=? AND ((settled_in_trip_id IS NOT NULL OR settled_in_trip_courier_id IS NOT NULL) OR delivery_channel='office' OR (incident_scope='warehouse' AND incident_type<>'')) AND statement_id IS NULL AND (status IN ('delivered','partial','evasion','returned','cancelled','lost','damaged') OR (incident_scope='warehouse' AND incident_type<>'')) ORDER BY id", [mid]));
+    const rowsRaw = await orderRowsBatch(await DB.all("SELECT * FROM orders WHERE merchant_id=? AND ((settled_in_trip_id IS NOT NULL OR settled_in_trip_courier_id IS NOT NULL) OR delivery_channel='office' OR (incident_scope='warehouse' AND incident_type<>'') OR COALESCE(return_snapshot,'')<>'') AND statement_id IS NULL AND (status IN ('delivered','partial','evasion','returned','cancelled','lost','damaged') OR (incident_scope='warehouse' AND incident_type<>'')) ORDER BY id", [mid]));
     const rows = rowsRaw.map(o => ({ code: o.code, status: o.status, display_status: statementDisplayStatus(o), delivery_channel: o.delivery_channel || 'courier', created_at: o.created_at, cod_amount: o.money.cod_amount, actual_collected_amount: o.money.actual_collected_amount, office_service_fee: o.money.office_charged, multiplier: o.money.multiplier, merchant_net: o.money.merchant_net, status_reason_code: o.status_reason_code || '', status_reason_label: o.status_reason_label || '', status_reason_note: o.status_reason_note || '', notes: orderNotesText(o), incident_type: o.incident_type || '', incident_bearer: o.incident_bearer || '', incident_scope: o.incident_scope || '', compensation: o.money.compensation || 0 }));
     const periodNet = C.round2(rows.reduce((s, r) => s + r.merchant_net, 0));
     const closing = C.round2(merchant.opening_balance + periodNet);

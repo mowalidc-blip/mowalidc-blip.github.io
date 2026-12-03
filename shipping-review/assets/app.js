@@ -5,7 +5,8 @@ const $$ = (s, root) => Array.from((root || document).querySelectorAll(s));
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const PAGE_SIZE = 25;
 const STATUSES = { new: 'جديد', withCourier: 'مع المندوب', delivered: 'تم التسليم', partial: 'تسليم جزئي', postponed: 'مؤجل', cancelled: 'لاغي', returned: 'مرتجع', evasion: 'تهرب عميل', lost: 'مفقود', damaged: 'تالف' };
-const STATUS_REASONS = { no_answer: 'لا يرد', phone_off: 'هاتف مغلق', customer_postpone: 'تأجيل بطلب العميل', refused: 'رفض استلام', unclear_address: 'عنوان غير واضح', other: 'أخرى' };
+const STATUS_REASONS = { no_answer: 'لا يرد', phone_off: 'هاتف مغلق', customer_postpone: 'تأجيل بطلب العميل', refused: 'رفض استلام', unclear_address: 'عنوان غير واضح', sender_request: 'بطلب من الراسل', customer_cancelled_followup: 'العميل ألغى أثناء المتابعة', attempts_exhausted: 'استنفاد محاولات التوصيل', other: 'أخرى' };
+const RETURN_CONVERSION_REASONS = { sender_request: 'بطلب من الراسل', customer_cancelled_followup: 'العميل ألغى أثناء المتابعة', attempts_exhausted: 'استنفاد محاولات التوصيل', other: 'أخرى' };
 const INCIDENT_BEARERS = { company: 'الشركة', courier: 'المندوب', source: 'المصدر' };
 function reasonLabel(code) { return STATUS_REASONS[code] || ''; }
 function reasonText(o) {
@@ -996,6 +997,7 @@ function renderOrders() {
         (!o.settled && !(trip && (trip.section_status || trip.status) === 'closed') ? '<button type="button" data-edit-order="' + o.id + '">تعديل البيانات</button>' : '') +
         (!o.settled && !(trip && (trip.section_status || trip.status) === 'closed') && !['delivered', 'partial', 'lost', 'damaged'].includes(o.status) ? '<button type="button" data-incident-order="' + o.id + '">مفقود / تالف</button>' : '') +
         (S.user.role === 'manager' && !o.settled && !o.statement_id && !o.incident_type && ['warehouse_ready', 'warehouse_postponed', 'warehouse_return_final'].includes(o.custody_status) ? '<button type="button" data-warehouse-incident="' + o.id + '">حادثة مخزنية</button>' : '') +
+        (o.status === 'postponed' && o.custody_status === 'warehouse_postponed' && !o.settled && !o.statement_id && !o.incident_type ? '<button type="button" data-return-convert="' + o.id + '">إرجاع للراسل</button>' : '') +
       '</td></tr>';
   }).join('');
   const ordGuard = listGuardHtml('orders', 'جاري تحميل الشحنات…', 'تعذر تحميل الشحنات');
@@ -1018,6 +1020,7 @@ function renderOrders() {
   $$('[data-edit-order]', table).forEach(b => b.onclick = () => editOrderFlow(Number(b.dataset.editOrder), b));
   $$('[data-incident-order]', table).forEach(b => b.onclick = () => incidentFlow(Number(b.dataset.incidentOrder), b));
   $$('[data-warehouse-incident]', table).forEach(b => b.onclick = () => warehouseIncidentFlow(Number(b.dataset.warehouseIncident), b));
+  $$('[data-return-convert]', table).forEach(b => b.onclick = () => returnConversionFlow([Number(b.dataset.returnConvert)], b));
   refreshActionStates();
 }
 async function editOrderFlow(orderId, btn) {
@@ -1092,6 +1095,43 @@ async function warehouseIncidentFlow(orderId, btn) {
       toast('تم تسجيل الحادثة المخزنية؛ التعويض سيظهر في كشف الراسل.');
       await load();
     }, { keepDisabledOnSuccess: true, loadingText: 'جاري تسجيل الحادثة…' });
+  } });
+}
+async function returnConversionFlow(ids, btn, merchantId) {
+  const reasonMap = window.ShippingCalc && window.ShippingCalc.RETURN_CONVERSION_REASONS ? window.ShippingCalc.RETURN_CONVERSION_REASONS : RETURN_CONVERSION_REASONS;
+  const chips = Object.entries(reasonMap).map(([code, label]) => '<label class="reason-chip"><input type="radio" name="status_reason_code" value="' + code + '"> ' + esc(label) + '</label>').join('');
+  const scopeText = merchantId ? 'كل مؤجلات الراسل بالمخزن' : ids.length === 1 ? 'الشحنة ' + codeHtml((orderById(ids[0]) || {}).code || ids[0]) : numHtml(ids.length) + ' شحنات محددة';
+  const body = '<p>تحويل ' + scopeText + ' إلى مرتجع نهائي للراسل. اختر سبب الإرجاع صراحة:</p><div class="reason-chips">' + chips + '</div>' +
+    '<label>ملاحظة <input name="status_reason_note" placeholder="ملاحظة إضافية (إلزامية عند اختيار أخرى)"></label>' +
+    '<p class="muted">المحاسبة تُلقط لحظة التحويل: المرتجع المجاني بلا رسم، وبشحن تبقى خدمة المكتب رسمًا على الراسل بعمولة مندوب صفر دون فتح تقفيلته.</p>';
+  await showModal({ title: 'إرجاع مؤجل للراسل', bodyHtml: body, confirmText: 'تأكيد الإرجاع للراسل', confirmDisabled: true, onOpen: (overlay, confirmBtn) => {
+    const noteInput = overlay.querySelector('[name="status_reason_note"]');
+    const refresh = () => {
+      const chosen = overlay.querySelector('input[name="status_reason_code"]:checked');
+      confirmBtn.disabled = !chosen || (chosen.value === 'other' && !(noteInput && noteInput.value.trim()));
+    };
+    overlay.querySelectorAll('input[name="status_reason_code"]').forEach(r => r.addEventListener('change', refresh));
+    if (noteInput) noteInput.addEventListener('input', refresh);
+    refresh();
+  }, validate: v => {
+    if (!v.status_reason_code) return 'اختر سبب الإرجاع صراحة قبل الحفظ.';
+    if (v.status_reason_code === 'other' && !String(v.status_reason_note || '').trim()) return 'سبب «أخرى» يحتاج ملاحظة.';
+    return '';
+  }, onConfirm: async values => {
+    if (!navigator.onLine || sessionExpired) throw new Error('تحويل المؤجل لمرتجع يحتاج اتصالًا وجلسة نشطة.');
+    await withButtonLock(btn, async () => {
+      const payload = { status_reason_code: values.status_reason_code, status_reason_note: values.status_reason_note || '' };
+      let summary;
+      if (merchantId || ids.length !== 1) {
+        const r = await ApiClient.post('/api/orders/return-to-sender-bulk', { ...payload, order_ids: ids, merchant_id: merchantId || undefined });
+        summary = 'حُوّلت ' + r.converted + ' شحنة لمرتجع نهائي' + (r.failed ? ' وتعذّر ' + r.failed + ': ' + r.results.filter(x => !x.ok).map(x => x.code + ' (' + x.error + ')').join('؛ ') : '') + '.';
+      } else {
+        await ApiClient.post('/api/orders/' + ids[0] + '/return-to-sender', payload);
+        summary = 'حُوّلت الشحنة لمرتجع نهائي للراسل؛ ستظهر في إذن المرتجعات وكشف الراسل.';
+      }
+      toast(summary);
+      await load();
+    }, { keepDisabledOnSuccess: true, loadingText: 'جاري تحويل المؤجل…' });
   } });
 }
 async function confirmWarehouseReceipt(orderId, exchange, btn) {
@@ -1847,7 +1887,14 @@ function renderFollowup() {
     const list = (followupTab === 'postponed' ? postponed : followupTab === 'returned' ? returnedList : cancelled).filter(matchOrder);
     count = list.length;
     const emptyTitle = followupTab === 'postponed' ? 'لا توجد شحنات مؤجلة' : followupTab === 'returned' ? 'لا توجد مرتجعات' : 'لا توجد شحنات ملغية';
-    html = list.length ? list.map(o => '<article class="followup-card"><h4>' + codeHtml(o.code) + ' — ' + esc(o.customer_name) + '</h4><p>' + statusBadge(o.status) + ' — الهاتف: ' + phoneHtml(o.phone) + '</p><p>العنوان: ' + esc(o.address || '—') + ' — المنطقة: ' + esc(areaName(o)) + ' — الراسل: ' + esc(merchantName(o.merchant_id)) + '</p>' + (reasonText(o) ? '<p><strong>' + esc(reasonText(o)) + '</strong></p>' : '') + (o.notes ? '<p>ملاحظات: ' + esc(o.notes) + '</p>' : '') + '<p class="muted">تاريخ الشحنة: ' + esc(fmtDate(o.created_at)) + (o.postpone_count ? ' — مرات التأجيل: ' + numHtml(o.postpone_count) : '') + '</p>' + contactLinks(o) + '</article>').join('') : emptyState(emptyTitle, 'ستظهر الشحنات هنا عند تسجيلها بهذه الحالة مع سببها.');
+    const convertible = o => followupTab === 'postponed' && o.custody_status === 'warehouse_postponed' && !o.settled && !o.statement_id && !o.incident_type;
+    const bulkBar = followupTab === 'postponed' && list.some(convertible)
+      ? '<div class="next-step"><span class="next-code">إرجاع مؤجلات بالمخزن للراسل:</span>' +
+        '<button type="button" data-return-convert-selected>إرجاع المحدد</button>' +
+        '<label>أو كل مؤجلات راسل <select id="fuConvertMerchant">' + (S.merchants || []).map(m => '<option value="' + m.id + '">' + esc(m.name) + '</option>').join('') + '</select></label>' +
+        '<button type="button" data-return-convert-merchant>إرجاع مؤجلات الراسل</button></div>'
+      : '';
+    html = list.length ? bulkBar + list.map(o => '<article class="followup-card"><h4>' + (convertible(o) ? '<label><input type="checkbox" class="fuConvertCheck" value="' + o.id + '" aria-label="تحديد الشحنة ' + esc(o.code) + ' للإرجاع"> </label>' : '') + codeHtml(o.code) + ' — ' + esc(o.customer_name) + '</h4><p>' + statusBadge(o.status) + ' — الهاتف: ' + phoneHtml(o.phone) + '</p><p>العنوان: ' + esc(o.address || '—') + ' — المنطقة: ' + esc(areaName(o)) + ' — الراسل: ' + esc(merchantName(o.merchant_id)) + '</p>' + (reasonText(o) ? '<p><strong>' + esc(reasonText(o)) + '</strong></p>' : '') + (o.notes ? '<p>ملاحظات: ' + esc(o.notes) + '</p>' : '') + '<p class="muted">تاريخ الشحنة: ' + esc(fmtDate(o.created_at)) + (o.postpone_count ? ' — مرات التأجيل: ' + numHtml(o.postpone_count) : '') + '</p>' + contactLinks(o) + (convertible(o) ? '<div class="card-actions"><button type="button" class="big" data-return-convert="' + o.id + '">إرجاع للراسل</button></div>' : '') + '</article>').join('') : emptyState(emptyTitle, 'ستظهر الشحنات هنا عند تسجيلها بهذه الحالة مع سببها.');
   } else {
     const list = decisions.filter(e => matchOrder(orderById(e.order_id)));
     count = list.length;
@@ -1858,6 +1905,20 @@ function renderFollowup() {
   box.innerHTML = fuGuard || html;
   $$('[data-ev-approve]', box).forEach(b => b.onclick = () => evDecisionFlow(b.dataset.evApprove, 'approve', b));
   $$('[data-ev-reject]', box).forEach(b => b.onclick = () => evDecisionFlow(b.dataset.evReject, 'reject', b));
+  $$('[data-return-convert]', box).forEach(b => b.onclick = () => returnConversionFlow([Number(b.dataset.returnConvert)], b));
+  const selBtn = box.querySelector('[data-return-convert-selected]');
+  if (selBtn) selBtn.onclick = () => {
+    const ids = $$('.fuConvertCheck', box).filter(c => c.checked).map(c => Number(c.value));
+    if (!ids.length) return toast('حدد شحنة مؤجلة واحدة على الأقل أولًا.', true);
+    returnConversionFlow(ids, selBtn);
+  };
+  const merBtn = box.querySelector('[data-return-convert-merchant]');
+  if (merBtn) merBtn.onclick = () => {
+    const sel = box.querySelector('#fuConvertMerchant');
+    const mid = sel ? Number(sel.value) : 0;
+    if (!mid) return toast('اختر الراسل أولًا.', true);
+    returnConversionFlow([], merBtn, mid);
+  };
   refreshActionStates();
 }
 async function evDecisionFlow(id, decision, btn) {
