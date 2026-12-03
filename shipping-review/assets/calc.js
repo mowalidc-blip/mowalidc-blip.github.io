@@ -14,7 +14,23 @@
     damaged: 'تالف'
   };
 
-  /* أسباب التأجيل/المرتجع المنظمة: اختيار واحد بلمسة، و«أخرى» بملاحظة إلزامية. */
+  /* أسباب منظمة منفصلة للتأجيل والمرتجع: «تأجيل بطلب العميل» للتأجيل فقط،
+     و«رفض استلام» للمرتجع فقط؛ أسباب تعذر التواصل قد تنتهي لأيٍّ منهما.
+     لا اختيار مسبق في الواجهة، و«أخرى» بملاحظة إلزامية. */
+  var POSTPONE_REASONS = {
+    no_answer: 'لا يرد',
+    phone_off: 'هاتف مغلق',
+    customer_postpone: 'تأجيل بطلب العميل',
+    unclear_address: 'عنوان غير واضح',
+    other: 'أخرى'
+  };
+  var RETURN_REASONS = {
+    refused: 'رفض استلام',
+    no_answer: 'لا يرد',
+    phone_off: 'هاتف مغلق',
+    unclear_address: 'عنوان غير واضح',
+    other: 'أخرى'
+  };
   var STATUS_REASONS = {
     no_answer: 'لا يرد',
     phone_off: 'هاتف مغلق',
@@ -23,12 +39,17 @@
     unclear_address: 'عنوان غير واضح',
     other: 'أخرى'
   };
+  function reasonsForStatus(status) { return status === 'returned' ? RETURN_REASONS : POSTPONE_REASONS; }
   function statusReasonLabel(code) { return STATUS_REASONS[code] || ''; }
   function validateStatusReason(status, reasonCode, reasonNote) {
     if (status !== 'postponed' && status !== 'returned') return { ok: true, code: String(reasonCode || ''), note: String(reasonNote || '').trim() };
     var code = String(reasonCode || '').trim();
     var note = String(reasonNote || '').trim();
-    if (!STATUS_REASONS[code]) return { ok: false, error: 'اختر سبب التأجيل/المرتجع: لا يرد، هاتف مغلق، تأجيل بطلب العميل، رفض استلام، عنوان غير واضح، أو أخرى.' };
+    var allowed = reasonsForStatus(status);
+    if (!allowed[code]) {
+      var labels = Object.keys(allowed).map(function (k) { return allowed[k]; }).join('، ');
+      return { ok: false, error: 'اختر سبب ' + (status === 'postponed' ? 'التأجيل' : 'المرتجع') + ' صراحة: ' + labels + '.' };
+    }
     if (code === 'other' && !note) return { ok: false, error: 'سبب «أخرى» يحتاج ملاحظة توضيحية.' };
     return { ok: true, code: code, note: note };
   }
@@ -630,7 +651,7 @@
   }
 
   var api = {
-    STATUSES: STATUSES, STATUS_REASONS: STATUS_REASONS, statusReasonLabel: statusReasonLabel, validateStatusReason: validateStatusReason,
+    STATUSES: STATUSES, STATUS_REASONS: STATUS_REASONS, POSTPONE_REASONS: POSTPONE_REASONS, RETURN_REASONS: RETURN_REASONS, reasonsForStatus: reasonsForStatus, statusReasonLabel: statusReasonLabel, validateStatusReason: validateStatusReason,
     ROLES: ROLES, num: num, round2: round2, normalizePhone: normalizePhone,
     shouldIgnoreScan: shouldIgnoreScan, freezeFromArea: freezeFromArea, effectiveAreaPricing: effectiveAreaPricing,
     code128Values: code128Values, code128Modules: code128Modules, code128Svg: code128Svg,

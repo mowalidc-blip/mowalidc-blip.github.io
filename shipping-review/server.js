@@ -1443,6 +1443,8 @@ async function validateImportRows(mappedRows) {
 async function importMappedRows(user, mappedRows) {
   let validation = null;
   let created = 0;
+  let createdCodes = [];
+  let importBatches = [];
   await DB.transaction(async () => {
     validation = await validateImportRows(mappedRows);
     const valid = validation.rows.map((detail, i) => ({ detail, row: mappedRows[i] })).filter(x => x.detail.valid);
@@ -1485,12 +1487,17 @@ async function importMappedRows(user, mappedRows) {
       return [detail.code, merchantId, row.customer_name || '', detail.phone, row.address || '', areaId, detail.cod_amount, detail.multiplier, detail.extra_bearer, frozen.frozen_courier_fee_base, frozen.frozen_company_profit_base, frozen.frozen_courier_fee, frozen.frozen_office_service, frozen.frozen_company_profit, row.is_exchange ? 1 : 0, row.allow_open ? 1 : 0, 'awaiting_pickup', stamp, batch ? batch.id : null, detail.notes || ''];
     });
     created = await bulkInsert('orders', ['code', 'merchant_id', 'customer_name', 'phone', 'address', 'area_id', 'cod_amount', 'multiplier', 'extra_bearer', 'frozen_courier_fee_base', 'frozen_company_profit_base', 'frozen_courier_fee', 'frozen_office_service', 'frozen_company_profit', 'is_exchange', 'allow_open', 'custody_status', 'custody_since', 'intake_batch_id', 'notes'], values);
+    createdCodes = valid.map(({ detail }) => detail.code);
+    importBatches = [...batchByMerchant.values()].map(batch => ({
+      merchant_id: batch.merchantId, batch_id: batch.id, count: batch.count,
+      codes: valid.filter(({ row }) => (row.merchant_id || (row.merchant_name ? (merchantByName.get(String(row.merchant_name).trim()) || null) : null) || 0) === (batch.merchantId || 0)).map(({ detail }) => detail.code)
+    }));
   });
   const skipped = validation.invalid_count;
   const warnings = validation.rows.flatMap(d => d.warnings.map(w => 'صف ' + d.row + ': ' + w));
   validation.errors.forEach(e => { if (e.errors.some(x => x.includes('مكرر') || x.includes('تكرار'))) warnings.push('مكرر: ' + e.code); });
   await audit(user, 'order.import', 'order', '', null, { created, skipped });
-  return { created, skipped, rejected: skipped, warnings, errors: validation.errors, rejected_rows: validation.rejected_rows, validation: { total: validation.total, valid_count: validation.valid_count, invalid_count: validation.invalid_count } };
+  return { created, skipped, rejected: skipped, warnings, errors: validation.errors, rejected_rows: validation.rejected_rows, created_codes: createdCodes, import_batches: importBatches, validation: { total: validation.total, valid_count: validation.valid_count, invalid_count: validation.invalid_count } };
 }
 
 async function api(req, res, url) {
@@ -2175,12 +2182,33 @@ async function api(req, res, url) {
     const q = String(url.searchParams.get('q') || '').trim();
     if (q) { where.push('(' + likeClause('action') + ' OR ' + likeClause('user_name') + ' OR ' + likeClause('reason') + ')'); params.push(likePattern(q), likePattern(q), likePattern(q)); }
     const whereSql = where.length ? ' WHERE ' + where.join(' AND ') : '';
+    /* إثراء آخر الحركات بمرجع مفهوم: كود الشحنة أو كود الرحلة بدل رقم داخلي مجرد. */
+    const enrichAudit = async rows => {
+      const orderIds = [...new Set(rows.filter(r => r.entity === 'order' && Number(r.entity_id)).map(r => Number(r.entity_id)))];
+      const tripIds = [...new Set(rows.filter(r => r.entity === 'trip' && Number(r.entity_id)).map(r => Number(r.entity_id)))];
+      const sectionIds = [...new Set(rows.filter(r => r.entity === 'trip_courier' && Number(r.entity_id)).map(r => Number(r.entity_id)))];
+      const orderMap = new Map();
+      const tripMap = new Map();
+      const sectionMap = new Map();
+      if (orderIds.length) (await DB.all('SELECT id,code FROM orders WHERE id IN (' + placeholders(orderIds.length) + ')', orderIds)).forEach(r => orderMap.set(Number(r.id), r.code));
+      if (tripIds.length) (await DB.all('SELECT id,trip_code FROM trips WHERE id IN (' + placeholders(tripIds.length) + ')', tripIds)).forEach(r => tripMap.set(Number(r.id), r.trip_code || ('رحلة ' + r.id)));
+      if (sectionIds.length) (await DB.all('SELECT tc.id, t.trip_code, u.name courier_name FROM trip_couriers tc JOIN trips t ON t.id=tc.trip_id JOIN users u ON u.id=tc.courier_user_id WHERE tc.id IN (' + placeholders(sectionIds.length) + ')', sectionIds)).forEach(r => sectionMap.set(Number(r.id), (r.trip_code || '') + ' — ' + r.courier_name));
+      return rows.map(r => {
+        let after = {};
+        try { after = JSON.parse(r.after_json || '{}'); } catch (e) {}
+        const reference = r.entity === 'order' ? (orderMap.get(Number(r.entity_id)) || after.code || '')
+          : r.entity === 'trip' ? (tripMap.get(Number(r.entity_id)) || '')
+          : r.entity === 'trip_courier' ? (sectionMap.get(Number(r.entity_id)) || '')
+          : (after.code || '');
+        return { ...r, reference };
+      });
+    };
     if (url.searchParams.get('cursor') != null || !url.searchParams.get('page')) {
       const page = await keysetQuery('audit_logs', whereSql, params, url);
-      return send(res, 200, { ok: true, audit: page.rows, total: page.total, page_size: page.page_size, page: 1, total_pages: Math.max(1, Math.ceil(page.total / page.page_size)), has_more: page.has_more, next_cursor: page.next_cursor });
+      return send(res, 200, { ok: true, audit: await enrichAudit(page.rows), total: page.total, page_size: page.page_size, page: 1, total_pages: Math.max(1, Math.ceil(page.total / page.page_size)), has_more: page.has_more, next_cursor: page.next_cursor });
     }
     const total = (await DB.get('SELECT COUNT(*) c FROM audit_logs' + whereSql, params)).c;
-    const audit = await DB.all('SELECT * FROM audit_logs' + whereSql + ' ORDER BY id DESC LIMIT ? OFFSET ?', [...params, pg.pageSize, pg.offset]);
+    const audit = await enrichAudit(await DB.all('SELECT * FROM audit_logs' + whereSql + ' ORDER BY id DESC LIMIT ? OFFSET ?', [...params, pg.pageSize, pg.offset]));
     return send(res, 200, { ok: true, audit, ...pageMeta(total, pg) });
   }
 
@@ -2876,7 +2904,9 @@ async function api(req, res, url) {
       const r = await closingForSection(section.id);
       if (r.pendingEvasions.length) return err(res, 400, 'يوجد ' + r.pendingEvasions.length + ' طلب تهرب بانتظار قرار المتابعة (' + r.pendingEvasions.join(', ') + '). إغلاق القسم ممنوع حتى تُحسم كل طلبات التهرب.');
       if (r.parcelsMissing.length) return err(res, 400, 'طرود غير مسجلة بالمخزن: ' + r.parcelsMissing.join(', '));
-      const cashReceived = b.cash_received == null ? r.courierRemitToOffice : C.num(b.cash_received);
+      /* الكاش المستلم يُدخل يدويًا بعد العدّ؛ لا افتراض صامت للمطلوب توريده. */
+      if (b.cash_received == null || String(b.cash_received).trim() === '') return err(res, 400, 'اكتب الكاش المستلم فعليًا من المندوب قبل الإغلاق النهائي؛ لا يُفترض المبلغ المطلوب.');
+      const cashReceived = C.round2(C.num(b.cash_received));
       const shortage = C.round2(r.courierRemitToOffice - cashReceived);
       if (shortage > 0 && await setting('cash_shortage_policy') === 'reject') return err(res, 400, 'عجز كاش ' + shortage + ' والإعداد يرفض الإغلاق مع العجز.');
       let applied = false;
@@ -3010,7 +3040,8 @@ async function api(req, res, url) {
     const closing = C.round2(merchant.opening_balance + periodNet);
     if (stmtMatch[2] === 'statement') {
       const payouts = await DB.all('SELECT * FROM merchant_payouts WHERE merchant_id=? ORDER BY id DESC LIMIT 20', [mid]);
-      return send(res, 200, { ok: true, merchant, rows, opening_balance: merchant.opening_balance, period_net: periodNet, closing_balance: closing, available_payout: Math.max(C.round2(merchant.opening_balance), 0), payouts });
+      const returnsReady = await DB.get("SELECT COUNT(*) c FROM orders WHERE merchant_id=? AND custody_status IN ('warehouse_return_final','warehouse_return') AND status<>'postponed'", [mid]);
+      return send(res, 200, { ok: true, merchant, rows, opening_balance: merchant.opening_balance, period_net: periodNet, closing_balance: closing, available_payout: Math.max(C.round2(merchant.opening_balance), 0), returns_ready_count: Number(returnsReady.c), payouts });
     }
     if (!requireOnlineGate(req, res)) return;
     const b = await readBody(req);

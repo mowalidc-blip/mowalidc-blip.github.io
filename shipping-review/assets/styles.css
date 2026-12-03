@@ -59,7 +59,7 @@ small.hint,.hint{color:#5d6f64;font-weight:400;font-size:12px}
 .sync-badge.offline{background:#f3b8b8;color:#5f1515;border-color:#f3b8b8}
 .main-tabs{position:sticky;top:76px;z-index:55;display:flex;gap:8px;overflow-x:auto;padding:10px 16px;background:#e8f1ec;border-bottom:1px solid #cfe0d5;scrollbar-width:thin}
 .main-tab{white-space:nowrap;border-radius:999px;background:#fff}
-.main-tab.active{background:#0f3d2e;color:#fff}
+.main-tab.active{background:#0f3d2e;color:#fff;border:2px solid #082a1f;font-weight:900;box-shadow:0 2px 8px rgba(8,42,31,.35);text-decoration:underline;text-underline-offset:3px}
 .page-head{display:flex;gap:14px;align-items:flex-start;max-width:1220px;margin:0 auto;padding:16px 16px 0}
 .page-head h2{margin:0;font-size:24px}
 .page-head p{margin:3px 0 0}
@@ -131,9 +131,9 @@ tr:last-child td{border-bottom:0}
 .audit-row small,.exception-row small,.attention-row small{color:#5d6f64}
 .chips{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
 .chip{border-radius:999px;min-height:40px}
-.chip.active{background:#0f3d2e;color:#fff}
+.chip.active{background:#0f3d2e;color:#fff;border:2px solid #082a1f;font-weight:900;box-shadow:0 2px 8px rgba(8,42,31,.35)}
 .subtabs{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
-.subtab.active{background:#0f3d2e;color:#fff}
+.subtab.active{background:#0f3d2e;color:#fff;border:2px solid #082a1f;font-weight:900;box-shadow:0 2px 8px rgba(8,42,31,.35);text-decoration:underline;text-underline-offset:3px}
 .warehouse-card,.evasion-card,.followup-card,.courier-card{background:#fff;border:1px solid #dce6df;border-radius:12px;padding:14px;margin-bottom:12px}
 .warehouse-card h4,.evasion-card h4,.followup-card h4,.courier-card h4{margin:0 0 7px;font-size:17px}
 .card-actions{display:flex;gap:9px;flex-wrap:wrap;margin-top:12px}
@@ -232,3 +232,13 @@ tr:last-child td{border-bottom:0}
 .reason-chip:has(input:checked){border-color:#1a9e54;background:rgba(26,158,84,.12);font-weight:700}
 .courier-breakdown{border:1px solid var(--border,#ccc);border-radius:10px;padding:10px 12px;margin-top:8px}
 .courier-breakdown p{margin:4px 0}
+/* جولة التسلسل والموبايل: شريط الخطوة التالية وعدّاد فرق الكاش وترقيم خطوات اليوم. */
+.next-step{display:flex;gap:9px;flex-wrap:wrap;align-items:center;background:#eaf4ee;border:2px solid #1a9e54;border-radius:12px;padding:12px;margin:12px 0}
+.next-step .next-code{font-size:1.15rem;font-weight:900}
+.cash-diff{font-weight:800;align-self:center}
+.cash-diff.warn{color:#b3261e}
+.step-num{display:inline-flex;align-items:center;justify-content:center;min-width:30px;height:30px;border-radius:999px;background:#0f3d2e;color:#fff;font-weight:900;margin-inline-end:8px}
+.quick-action .step-num{flex:0 0 auto}
+.import-next{display:flex;gap:9px;flex-wrap:wrap;margin-top:10px}
+.trip-manage-card{border:2px solid #1a9e54}
+@media (max-width:640px){.next-step button{flex:1 1 140px;min-height:48px}.cash-diff{flex-basis:100%}}
