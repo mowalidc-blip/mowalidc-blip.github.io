@@ -161,6 +161,12 @@ tr:last-child td{border-bottom:0}
 .issue-list{max-height:280px;overflow:auto}
 .issue-list li{margin-bottom:6px}
 .print-area{display:none}
+/* البوليصة على الشاشة (معاينة/فحص): نفس تباعد الليبل والقيمة كما في الطباعة */
+.waybill-row{display:flex;gap:5mm}
+.waybill-row span{flex:0 0 30mm}
+.waybill-row strong{margin-inline-start:2mm}
+.waybill-sort{font-weight:900;text-align:center}
+.waybill-barcode svg{max-height:22mm}
 @media(max-width:900px){
   .metrics-grid{grid-template-columns:repeat(2,1fr)}
   .quick-grid{grid-template-columns:1fr 1fr}
@@ -204,12 +210,15 @@ tr:last-child td{border-bottom:0}
   .print-doc footer{margin-top:36px;display:flex;justify-content:space-between;gap:20px}
   /* بوليصات الشحن */
   .waybill{font-family:system-ui,Tahoma,Arial,sans-serif;border:2px solid #000;padding:4mm;box-sizing:border-box;overflow:hidden}
-  .waybill-head{display:flex;justify-content:space-between;border-bottom:1px solid #000;padding-bottom:2mm;margin-bottom:2mm;font-size:11pt}
+  .waybill-head{display:flex;justify-content:space-between;gap:4mm;border-bottom:1px solid #000;padding-bottom:2mm;margin-bottom:2mm;font-size:11pt}
+  .waybill-company-meta{text-align:center;font-size:9.5pt;color:#222;margin-bottom:2mm}
+  .waybill-sort{font-size:22pt;font-weight:900;text-align:center;border:2px solid #000;padding:1.5mm;margin:2mm 0}
   .waybill-barcode{text-align:center;margin:2mm 0}
-  .waybill-barcode svg{width:100%;height:14mm}
+  .waybill-barcode svg{width:100%;height:22mm}
   .waybill-code{font-size:14pt;font-weight:800;letter-spacing:1px}
-  .waybill-row{display:flex;gap:3mm;border-bottom:1px dashed #666;padding:1.5mm 0;font-size:11pt}
-  .waybill-row span{flex:0 0 28mm;color:#333}
+  .waybill-row{display:flex;gap:5mm;border-bottom:1px dashed #666;padding:1.8mm 0;font-size:11pt}
+  .waybill-row span{flex:0 0 30mm;color:#333}
+  .waybill-row strong{margin-inline-start:2mm}
   .waybill-cod{font-size:16pt;font-weight:900;text-align:center;border:2px solid #000;padding:2mm;margin:2mm 0}
   .waybill-badges{display:flex;gap:2mm;flex-wrap:wrap;margin:2mm 0}
   .label-badge{border:2px solid #000;border-radius:2mm;padding:1mm 3mm;font-weight:800;font-size:11pt}

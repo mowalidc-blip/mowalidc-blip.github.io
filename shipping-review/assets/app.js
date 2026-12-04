@@ -23,6 +23,8 @@ const ACTION_LABELS = {
   'evasion.create': 'إنشاء طلب تهرب', 'evasion.decision': 'قرار تهرب', 'trip.create': 'إنشاء رحلة', 'trip.assign': 'إسناد شحنات لرحلة',
   'trip.request_close': 'طلب تقفيلة رحلة', 'trip.cancel_close_request': 'إلغاء طلب تقفيلة', 'trip.confirm_close': 'إغلاق رحلة نهائي',
   'trip.edit_closed': 'تعديل رحلة مقفولة', 'merchant.close_statement': 'إغلاق كشف راسل',
+  'order.labels_print': 'طباعة بوليصات شحن', 'courier.scan_assign': 'إسناد بالاسكان لمندوب',
+  'merchant.create': 'إنشاء راسل', 'merchant.update': 'تعديل بيانات راسل', 'merchant.settle': 'تسوية حساب راسل', 'merchant.payout': 'صرف مستحقات راسل',
   'sync.order_status': 'مزامنة حالة شحنة', 'sync.order_partial': 'مزامنة تسليم جزئي', 'sync.evasion_create': 'مزامنة طلب تهرب',
   'sync.order_create': 'مزامنة إنشاء شحنة', 'sync.warehouse_receive': 'مزامنة استلام مخزن', 'sync.trip_request_close': 'مزامنة طلب تقفيلة',
   'sync.exception_resolve': 'حسم استثناء مزامنة', 'backup.create': 'إنشاء نسخة احتياطية', 'backup.download': 'تنزيل نسخة احتياطية'
@@ -30,14 +32,15 @@ const ACTION_LABELS = {
 const ENTITY_LABELS = { order: 'شحنة', trip: 'رحلة', user: 'مستخدم', merchant: 'راسل', area: 'منطقة', evasion: 'طلب تهرب', settings: 'إعدادات', sync_exception: 'استثناء مزامنة', backup: 'نسخة احتياطية' };
 const ROUTES = {
   dashboard: { title: 'لوحة اليوم', help: 'أهم أرقام اليوم والمهام التي تحتاج متابعة.', roles: ['manager', 'office'] },
-  entry: { title: 'إدخال واستيراد', help: 'إضافة شحنة أو راسل أو منطقة، أو استيراد شيت بعد المعاينة.', roles: ['manager', 'office'] },
-  orders: { title: 'الشحنات', help: 'البحث والإسناد وسجل الحركات.', roles: ['manager', 'office'] },
-  trips: { title: 'الرحلات', help: 'فتح رحلة لمندوب، إضافة الشحنات الجاهزة بالمخزن، سحب الإسناد، والتقفيلة.', roles: ['manager', 'office'] },
-  senders: { title: 'حسابات الرواسل', help: 'عرض كشف الحساب وإغلاقه وطباعته.', roles: ['manager', 'office'] },
+  entry: { title: 'إدخال واستيراد', help: 'إضافة شحنة أو استيراد شيت بعد المعاينة.', roles: ['manager', 'office'] },
+  orders: { title: 'الشحنات', help: 'البحث وسجل الحركات وطباعة البوليصات.', roles: ['manager', 'office'] },
+  trips: { title: 'الرحلات', help: 'فتح رحلة مجمعة، إضافة الشحنات الجاهزة بالمخزن، سحب الإسناد، والتقفيلة التفصيلية.', roles: ['manager', 'office'] },
+  couriers: { title: 'المناديب', help: 'لوحة متابعة يومية: عهدة كل مندوب وحالة تقفيلته وإسناد بالاسكان.', roles: ['manager', 'office'] },
+  senders: { title: 'حسابات الرواسل', help: 'عرض كشف الحساب وتسويته وطباعته.', roles: ['manager', 'office'] },
   warehouse: { title: 'الفرز والمخزن', help: 'استلام الطرود الراجعة والمؤجلة وباقي الجزئي والبدائل.', roles: ['manager', 'office', 'warehouse'] },
   followup: { title: 'المتابعة', help: 'قرارات التهرب ومتابعة المؤجل والملغي.', roles: ['manager', 'followup'] },
   courier: { title: 'رحلتي', help: 'شحنات الرحلة الحالية وحالات التسليم.', roles: ['courier'] },
-  settings: { title: 'الإعدادات والمستخدمون', help: 'إعدادات التشغيل وإدارة حسابات الفريق.', roles: ['manager'] }
+  settings: { title: 'الإعدادات والمستخدمون', help: 'البيانات الأساسية وإعدادات التشغيل وإدارة حسابات الفريق.', roles: ['manager', 'office'] }
 };
 
 let S = null;
@@ -475,7 +478,7 @@ async function fetchTrips() {
   rebuildIndexes();
 }
 function routeListKeys(route) {
-  const keysByRoute = { dashboard: ['dashboard'], orders: ['orders', 'exceptions', 'audit'], trips: ['trips'], warehouse: ['warehouse'], followup: ['followup'], courier: ['courier'], settings: ['users'] };
+  const keysByRoute = { dashboard: ['dashboard'], orders: ['orders', 'exceptions', 'audit'], trips: ['trips'], couriers: ['couriers'], warehouse: ['warehouse'], followup: ['followup'], courier: ['courier'], settings: ['users'] };
   return keysByRoute[route] || [];
 }
 function beginRouteLoad(route) {
@@ -505,6 +508,10 @@ async function loadRouteData(route) {
     } else if (route === 'trips' && ['manager', 'office'].includes(S.user.role)) {
       await fetchTrips();
       if (managedTripId) await fetchManagedTrip(managedTripId);
+    } else if (route === 'couriers' && ['manager', 'office'].includes(S.user.role)) {
+      const r = await ApiClient.get('/api/couriers/board');
+      S.couriersBoard = r.couriers || [];
+      S.couriersBoardDate = r.date || '';
     } else if (route === 'warehouse') {
       const [ret, intk] = await Promise.all([
         ApiClient.get('/api/warehouse/queue?mode=returns&limit=50'),
@@ -763,10 +770,17 @@ function renderRouteSections(route) {
   if (route === 'dashboard') renderDashboard();
   if (route === 'orders') { renderOrders(); renderExceptions(); renderAudit(); }
   if (route === 'trips') { renderTrips(); renderTripManage(); updateTripControls(); }
+  if (route === 'couriers') renderCouriers();
   if (route === 'warehouse') renderWarehouse();
   if (route === 'followup') renderFollowup();
   if (route === 'courier') renderCourier();
-  if (route === 'settings') renderUsers();
+  if (route === 'settings') {
+    /* البيانات الأساسية للمكتب والمدير؛ إعدادات التشغيل والمستخدمون للمدير فقط. */
+    const managerOnly = S.user.role === 'manager';
+    const settingsCard = $('#settingsCard'); if (settingsCard) settingsCard.hidden = !managerOnly;
+    const usersCard = $('#usersCard'); if (usersCard) usersCard.hidden = !managerOnly;
+    renderUsers();
+  }
   refreshActionStates();
 }
 window.addEventListener('hashchange', () => {
@@ -842,9 +856,9 @@ function renderDashboard() {
   const actions = [
     { step: 1, label: 'شحنة جديدة أو استيراد شيت', note: 'إدخال الشحنات من الرواسل', fn: () => navigate('entry', { focus: '#orderForm [name=customer_name]' }) },
     { step: 2, label: 'استلام بالمخزن', note: d.warehousePendingCount + ' طرد بانتظار الاستلام', fn: () => navigate('warehouse', { focus: '#scanCode' }) },
-    { step: 3, label: 'إسناد لرحلة اليوم', note: 'من إدارة الرحلة النشطة', fn: () => openTripAssign([]) },
+    { step: 3, label: 'إسناد لرحلة اليوم', note: 'بالاسكان من قسم المناديب', fn: () => navigate('couriers', { focus: '#scanAssignCode' }) },
     { step: 4, label: 'تقفيلة المناديب', note: d.awaitingCount + ' قسم بانتظار المراجعة', fn: goAwaitingTrip },
-    { step: 5, label: 'كشف حساب الراسل', note: 'عرض وإغلاق الحساب', fn: () => navigate('senders', { focus: '#statementSender' }) }
+    { step: 5, label: 'كشف حساب الراسل', note: 'عرض الكشف وتسويته بزر واحد', fn: () => navigate('senders', { focus: '#statementSender' }) }
   ];
   $('#quickActions').innerHTML = actions.map((a, i) => '<button type="button" class="quick-action" data-quick="' + i + '"><span class="step-num" aria-hidden="true">' + a.step + '</span><span>' + esc(a.label) + '<br><small>' + esc(a.note) + '</small></span><span aria-hidden="true">←</span></button>').join('');
   $$('[data-quick]').forEach(b => b.onclick = () => actions[Number(b.dataset.quick)].fn());
@@ -863,6 +877,67 @@ function renderDashboard() {
   const audit = (S.audit || []).slice(0, 6);
   $('#recentActivity').innerHTML = dGuard ? dGuard : audit.length ? audit.map(a => '<div class="audit-row"><span>' + esc(actionLabel(a.action)) + (a.reference ? ' — ' + codeHtml(a.reference) : '') + '<br><small>' + esc(a.user_name || 'النظام') + ' — ' + esc(fmtDate(a.created_at)) + ' بتوقيت القاهرة</small></span></div>').join('') : emptyState('لا حركات بعد', 'ستظهر آخر الحركات هنا بعد بدء التشغيل.');
 }
+/* قسم المناديب: لوحة متابعة يومية من /api/couriers/board — العجز أحمر،
+   والأزرار تعمل من نفس الشاشة دون التنقل بين الرحلات. */
+function renderCouriers() {
+  const table = $('#couriersTable');
+  if (!table || !S || !['manager', 'office'].includes(S.user.role)) return;
+  const guard = listGuardHtml('couriers', 'جاري تحميل المناديب…', 'تعذر تحميل لوحة المناديب');
+  const openOnly = $('#couriersOpenOnly') && $('#couriersOpenOnly').checked;
+  let list = S.couriersBoard || [];
+  if (openOnly) list = list.filter(c => ['out', 'awaiting_close'].includes(c.closing_state));
+  const countEl = $('#couriersCount');
+  if (countEl) countEl.textContent = list.length ? 'المعروض ' + list.length + ' مندوب' + (S.couriersBoardDate ? ' — ' + S.couriersBoardDate : '') : '';
+  const head = '<thead><tr><th>المندوب</th><th>خرج اليوم</th><th>اتسلم</th><th>مؤجل</th><th>مرتجع</th><th>لسه معاه</th><th>إنجاز</th><th>آخر نشاط</th><th>متوقع تحصيله</th><th>مسلم للخزنة</th><th>عجز/زيادة</th><th>حالة التقفيلة</th><th>تنبيهات</th><th>إجراءات</th></tr></thead>';
+  const body = list.length ? list.map(c => {
+    const variance = c.shortage > 0 ? '<span class="neg">عجز ' + moneyHtml(c.shortage) + '</span>' : c.surplus > 0 ? 'زيادة ' + moneyHtml(c.surplus) : moneyHtml(0);
+    const closing = esc(c.closing_label) + (c.closing_state === 'closed' ? '<br><small>بواسطة ' + esc(c.closed_by || '') + ' — ' + esc(fmtDate(c.closed_at)) + '</small>' : '');
+    const alerts = (c.alerts || []).length ? c.alerts.map(a => '<span class="badge badge-red">' + esc(a.label) + '</span>').join(' ') : '—';
+    const actions = (c.trip_id ? '<button type="button" data-courier-closing="' + c.courier_user_id + '">بدء تقفيلة</button> <button type="button" data-courier-sheet="' + c.courier_user_id + '">شيت خط سير</button> ' : '') + '<button type="button" data-courier-transfer="' + c.courier_user_id + '">نقل طرد</button>';
+    return '<tr><td data-label="المندوب">' + esc(c.name) + (c.phone ? '<br><small>' + phoneHtml(c.phone) + '</small>' : '') + '</td>' +
+      '<td data-label="خرج اليوم">' + numHtml(c.out_today) + '</td><td data-label="اتسلم">' + numHtml(c.delivered) + (c.partial ? '<br><small>جزئي ' + numHtml(c.partial) + '</small>' : '') + '</td>' +
+      '<td data-label="مؤجل">' + numHtml(c.postponed) + '</td><td data-label="مرتجع">' + numHtml(c.returned) + '</td>' +
+      '<td data-label="لسه معاه">' + numHtml(c.with_him) + (c.old_parcels ? '<br><small class="neg">منها ' + numHtml(c.old_parcels) + ' قديم</small>' : '') + '</td>' +
+      '<td data-label="إنجاز">' + numHtml(c.progress_pct) + '%</td><td data-label="آخر نشاط">' + (c.last_activity_at ? esc(fmtDate(c.last_activity_at)) : '—') + '</td>' +
+      '<td data-label="متوقع تحصيله">' + moneyHtml(c.expected_collected) + '</td><td data-label="مسلم للخزنة">' + moneyHtml(c.handed_to_treasury) + '</td>' +
+      '<td data-label="عجز/زيادة">' + variance + '</td><td data-label="حالة التقفيلة">' + closing + '</td><td data-label="تنبيهات">' + alerts + '</td>' +
+      '<td data-label="إجراءات"><span class="card-actions">' + actions + '</span></td></tr>';
+  }).join('') : '<tr><td colspan="14">' + emptyState('لا مناديب للعرض', openOnly ? 'لا مندوب لم يقفل بعد.' : 'لا مناديب مفعّلون بعد؛ أضف مندوبًا من الإعدادات والمستخدمين.') + '</td></tr>';
+  table.innerHTML = head + '<tbody>' + (guard ? '<tr><td colspan="14">' + guard + '</td></tr>' : body) + '</tbody>';
+  $$('[data-courier-closing]', table).forEach(b => b.onclick = () => {
+    const c = (S.couriersBoard || []).find(x => x.courier_user_id === Number(b.dataset.courierClosing));
+    if (!c || !c.trip_id) return;
+    navigate('trips', { after: async () => { await fetchTrips(); renderTrips(); $('#tripSelect').value = c.trip_id; renderEntryData(); if (c.trip_courier_id) $('#tripCourierSelect').value = c.trip_courier_id; showClosing($('#showClosing')); } });
+  });
+  $$('[data-courier-sheet]', table).forEach(b => b.onclick = () => courierRouteSheet(Number(b.dataset.courierSheet), b));
+  $$('[data-courier-transfer]', table).forEach(b => b.onclick = () => transferParcelFlow(Number(b.dataset.courierTransfer)));
+}
+async function courierRouteSheet(courierId, btn) {
+  const c = (S.couriersBoard || []).find(x => x.courier_user_id === courierId);
+  if (!c || !c.trip_id) return toast('لا قسم نشط لهذا المندوب اليوم.', true);
+  try {
+    await withButtonLock(btn, async () => {
+      const r = await ApiClient.get('/api/trips/' + c.trip_id + '/orders?trip_courier_id=' + c.trip_courier_id);
+      const orders = r.orders || [];
+      const rows = orders.map((o, i) => '<tr><td>' + numHtml(i + 1) + '</td><td>' + esc(o.code) + '</td><td>' + esc(o.customer_name) + '</td><td>' + esc(o.phone) + (o.phone2 ? ' / ' + esc(o.phone2) : '') + '</td><td>' + esc(areaName(o)) + '</td><td>' + esc(o.address || '') + '</td><td>' + numHtml(o.pieces_count || 1) + '</td><td>' + moneyHtml(o.cod_amount) + '</td><td>' + esc(STATUSES[o.status] || o.status) + '</td></tr>').join('');
+      printHtml('شيت خط سير — ' + c.name, '<p>رحلة ' + numHtml(c.trip_id) + ' — عدد الشحنات: ' + numHtml(orders.length) + '</p><table><thead><tr><th>#</th><th>الكود</th><th>العميل</th><th>الهاتف</th><th>المنطقة</th><th>العنوان</th><th>قطع</th><th>التحصيل</th><th>الحالة</th></tr></thead><tbody>' + rows + '</tbody></table>');
+    }, { loadingText: 'جاري تجهيز الشيت…' });
+  } catch (e) { toast(e.message, true); }
+}
+async function transferParcelFlow(fromCourierId) {
+  const courierOpts = (S.couriers || []).filter(c => c.id !== fromCourierId).map(c => '<option value="' + c.id + '">' + esc(c.name) + '</option>').join('');
+  const body = '<label>كود الشحنة <input name="code" required placeholder="كود الطرد المراد نقله"></label>' +
+    '<label>المندوب المستلم <select name="to_courier_user_id">' + courierOpts + '</select></label>' +
+    '<label>ملاحظة <input name="note" placeholder="سبب النقل (اختياري)"></label>';
+  await showModal({ title: 'نقل طرد بين مناديب', bodyHtml: body, confirmText: 'نقل الطرد', validate: v => !String(v.code || '').trim() ? 'اكتب كود الشحنة.' : (!v.to_courier_user_id ? 'اختر المندوب المستلم.' : ''), onConfirm: async values => {
+    const found = await ApiClient.get('/api/orders?q=' + encodeURIComponent(values.code.trim()) + '&archive=1');
+    const order = (found.orders || []).find(o => o.code === values.code.trim());
+    if (!order) throw new Error('لا شحنة بهذا الكود: ' + values.code);
+    await ApiClient.post('/api/orders/' + order.id + '/transfer-custody', { to_courier_user_id: Number(values.to_courier_user_id), note: values.note || '' });
+    toast('نُقل الطرد ' + order.code + ' للمندوب المستلم.');
+    await load();
+  } });
+}
 function goAwaitingTrip() {
   const t = (S.awaitingTrips || [])[0] || (S.trips || []).find(x => x.status === 'awaiting_close');
   navigate('trips', { after: () => { if (t) { $('#tripSelect').value = t.id; showClosing($('#showClosing')); } } });
@@ -876,7 +951,9 @@ function preserveSelectValue(select, html) {
 }
 function renderEntryData() {
   if (!S || !['manager', 'office'].includes(S.user.role)) return;
-  $('#sendersList').innerHTML = (S.merchants || []).map(m => '<li>' + esc(m.name) + (m.phone ? ' — ' + phoneHtml(m.phone) : '') + (m.opening_balance !== undefined ? '<br><small>رصيد افتتاحي: ' + moneyHtml(m.opening_balance) + '</small>' : '') + '</li>').join('') || '<li>لا رواسل بعد. أضف أول راسل من النموذج.</li>';
+  const returnModeLabel = mode => mode === 'free' ? 'مرتجع مجاني' : mode === 'charged' ? 'مرتجع بشحن' : 'مرتجع حسب العام';
+  $('#sendersList').innerHTML = (S.merchants || []).map(m => '<li>' + esc(m.name) + (m.phone ? ' — ' + phoneHtml(m.phone) : '') + (m.opening_balance !== undefined ? '<br><small>رصيد افتتاحي: ' + moneyHtml(m.opening_balance) + '</small>' : '') + '<br><small>' + returnModeLabel(m.return_charge_mode) + (m.display_name ? ' — بوليصة: ' + esc(m.display_name) : '') + (m.hide_sender_name ? ' — الاسم مخفي من البوليصة' : '') + (m.max_attempts ? ' — أقصى محاولات: ' + numHtml(m.max_attempts) : '') + '</small> <button type="button" data-edit-merchant="' + m.id + '">تعديل</button></li>').join('') || '<li>لا رواسل بعد. أضف أول راسل من النموذج.</li>';
+  $$('[data-edit-merchant]').forEach(b => b.onclick = () => merchantEditFlow(Number(b.dataset.editMerchant)));
   $('#couriersList').innerHTML = (S.couriers || []).map(c => '<li>' + esc(c.name) + (c.phone ? ' — ' + phoneHtml(c.phone) : '') + '</li>').join('') || '<li>لا مناديب مفعّلون.</li>';
   $('#areasList').innerHTML = (S.areas || []).map(a => '<li>' + esc(a.name) + '<br><small>مندوب: ' + moneyHtml(a.courier_fee_base) + ' — شركة: ' + moneyHtml(a.company_profit_base) + ' — سعر افتراضي للشحنة: ' + moneyHtml(a.default_cod_amount || 0) + '</small></li>').join('') || '<li>لا مناطق بعد.</li>';
   const merchantOptions = (S.merchants || []).map(m => '<option value="' + m.id + '">' + esc(m.name) + '</option>').join('');
@@ -890,6 +967,7 @@ function renderEntryData() {
   preserveSelectValue($('#senderFilter'), '<option value="">كل الرواسل</option>' + merchantOptions);
   preserveSelectValue($('#areaFilter'), '<option value="">كل المناطق</option>' + areaOptions);
   preserveSelectValue($('#newTripCourier'), (S.couriers || []).map(c => '<option value="' + c.id + '">' + esc(c.name) + '</option>').join(''));
+  preserveSelectValue($('#scanAssignCourier'), (S.couriers || []).map(c => '<option value="' + c.id + '">' + esc(c.name) + '</option>').join(''));
   const tripDateInput = $('#newTripDate');
   if (tripDateInput && !tripDateInput.value) tripDateInput.value = todayKey();
   preserveSelectValue($('#tripSelect'), (S.trips || []).map(t => '<option value="' + t.id + '">' + esc(tripTitle(t)) + ' — ' + esc(TRIP_STATUSES[t.status] || 'حالة غير معروفة') + ' — مقفول ' + Number(t.sections_closed || 0) + ' من ' + Number(t.sections_total || 0) + (t.pending_custody ? ' — عهد معلقة' : '') + '</option>').join(''));
@@ -903,6 +981,21 @@ function renderEntryData() {
   updateOrderFeePreview(false);
   updateTripControls();
   updateStatementButtons();
+}
+async function merchantEditFlow(id) {
+  const m = (S.merchants || []).find(x => x.id === id);
+  if (!m) return;
+  const body = '<label>اسم الراسل <input name="name" required value="' + esc(m.name) + '"></label>' +
+    '<label>هاتف الراسل <input name="phone" inputmode="tel" value="' + esc(m.phone || '') + '"></label>' +
+    '<label>اسم العرض على البوليصة <input name="display_name" value="' + esc(m.display_name || '') + '" placeholder="الاسم التجاري (اختياري)"></label>' +
+    '<label class="check"><input name="hide_sender_name" type="checkbox"' + (m.hide_sender_name ? ' checked' : '') + '> إخفاء اسم الراسل من البوليصة</label>' +
+    '<label>سياسة مرتجع الراسل <select name="return_charge_mode">' + [['inherit', 'حسب إعداد الشركة العام'], ['free', 'مجاني دائمًا'], ['charged', 'بشحن على الراسل دائمًا']].map(([v, l]) => '<option value="' + v + '"' + ((m.return_charge_mode || 'inherit') === v ? ' selected' : '') + '>' + l + '</option>').join('') + '</select></label>' +
+    '<label>أقصى محاولات توصيل (اختياري) <input name="max_attempts" type="number" min="1" step="1" value="' + (m.max_attempts ?? '') + '" placeholder="فارغ = بلا حد"></label>';
+  await showModal({ title: 'تعديل بيانات الراسل', bodyHtml: body, confirmText: 'حفظ التعديل', validate: v => !String(v.name || '').trim() ? 'اسم الراسل مطلوب.' : '', onConfirm: async values => {
+    await ApiClient.put('/api/merchants/' + id, { name: values.name, phone: normalizePhone(values.phone || ''), display_name: values.display_name || '', hide_sender_name: !!values.hide_sender_name, return_charge_mode: values.return_charge_mode, max_attempts: values.max_attempts === '' ? null : Number(values.max_attempts) });
+    toast('حُفظت بيانات الراسل.');
+    await load();
+  } });
 }
 function selectedArea() {
   const select = document.querySelector('#orderForm [name=area_id]');
@@ -932,19 +1025,19 @@ function renderPricesList() {
     });
   });
 }
-function updateOrderFeePreview(forceFill) {
+function updateOrderFeePreview() {
   const form = $('#orderForm');
   if (!form || !S) return;
   const area = selectedArea();
   const codInput = form.elements.cod_amount;
-  if (!area) { $('#orderFeePreview').textContent = 'اختر منطقة لعرض السعر الافتراضي وحساب خدمة المكتب.'; return; }
-  const def = areaDefaultCod();
-  if (forceFill || codInput.dataset.manual !== '1') codInput.value = def ? String(def) : '';
-  const effectiveCod = numVal(codInput.value) > 0 ? numVal(codInput.value) : def;
+  if (!area) { $('#orderFeePreview').textContent = 'اختر منطقة لحساب خدمة المكتب.'; return; }
+  /* مبلغ التحصيل يُكتب صراحة ولا يُملأ من سعر المنطقة؛ المعاينة للرسوم فقط. */
+  const entered = String(codInput.value || '').trim();
   const pricing = ShippingCalc.effectiveAreaPricing(area, customPriceFor(form.elements.merchant_id.value, area.id));
-  const m = ShippingCalc.computeOrderMoney({ cod_amount: effectiveCod, status: 'delivered', multiplier: form.elements.multiplier.value, extraBearer: form.elements.extra_bearer.value }, pricing);
-  const manual = codInput.dataset.manual === '1' && numVal(codInput.value) !== def;
-  $('#orderFeePreview').innerHTML = 'سعر المنطقة الافتراضي: ' + moneyHtml(def) + ' — قيمة التحصيل ' + (manual ? 'المعدّلة يدويًا: ' + moneyHtml(codInput.value) : 'الحالية: ' + moneyHtml(effectiveCod)) + '<br>أجرة المندوب: ' + moneyHtml(m.courier_fee) + ' — ربح الشركة: ' + moneyHtml(m.company_profit) + ' — خدمة المكتب: ' + moneyHtml(m.office_service_fee) + (pricing.is_custom ? '<br><strong>سعر خاص لهذا الراسل في هذه المنطقة.</strong>' : '') + (m.warning ? '<br><span class="warn">' + esc(m.warning) + '</span>' : '');
+  const m = ShippingCalc.computeOrderMoney({ cod_amount: numVal(entered), status: 'delivered', multiplier: form.elements.multiplier.value, extraBearer: form.elements.extra_bearer.value }, pricing);
+  $('#orderFeePreview').innerHTML = (entered === '' ? '<span class="warn">اكتب مبلغ التحصيل صراحة (0 = مدفوع مسبقًا).</span><br>' : 'مبلغ التحصيل المكتوب: ' + moneyHtml(numVal(entered)) + '<br>') +
+    'أجرة المندوب: ' + moneyHtml(m.courier_fee) + ' — ربح الشركة: ' + moneyHtml(m.company_profit) + ' — خدمة المكتب: ' + moneyHtml(m.office_service_fee) +
+    (pricing.is_custom ? '<br><strong>سعر خاص لهذا الراسل في هذه المنطقة.</strong>' : '') + (m.warning ? '<br><span class="warn">' + esc(m.warning) + '</span>' : '');
 }
 
 function orderSearchText(o) {
@@ -1033,10 +1126,15 @@ async function editOrderFlow(orderId, btn) {
     '<label>العنوان <input name="address" value="' + esc(o.address || '') + '"></label>' +
     '<label>المنطقة <select name="area_id">' + areaOpts + '</select></label>' +
     '<label>قيمة التحصيل <input name="cod_amount" inputmode="decimal" value="' + esc(o.cod_amount) + '" required></label>' +
-    '<label>معامل أجرة المندوب <select name="multiplier">' + [1, 1.5, 2, 3].map(m => '<option value="' + m + '"' + (Number(o.multiplier || 1) === m ? ' selected' : '') + '>' + (m === 1 ? 'مرة واحدة' : m === 1.5 ? 'مرة ونصف' : m === 2 ? 'مرتين' : 'ثلاث مرات') + '</option>').join('') + '</select></label>' +
+    '<label>أجرة المندوب <select name="multiplier">' + [1, 1.5, 2, 3].map(m => '<option value="' + m + '"' + (Number(o.multiplier || 1) === m ? ' selected' : '') + '>' + (m === 1 ? 'أجرة عادية' : m === 1.5 ? 'مرة ونص' : m === 2 ? 'مرتين' : 'ثلاث مرات') + '</option>').join('') + '</select></label>' +
     '<label>زيادة المعامل على <select name="extra_bearer"><option value="sender"' + (o.extra_bearer !== 'company' ? ' selected' : '') + '>الراسل</option><option value="company"' + (o.extra_bearer === 'company' ? ' selected' : '') + '>الشركة</option></select></label>' +
     '<label class="check"><input name="allow_open" type="checkbox"' + (o.allow_open ? ' checked' : '') + '> مسموح للعميل بفتح الطرد</label>' +
-    '<label>ملاحظات <input name="notes" value="' + esc(o.notes || '') + '"></label>';
+    '<label>عدد القطع <input name="pieces_count" type="number" min="1" step="1" value="' + esc(o.pieces_count || 1) + '"></label>' +
+    '<label>رقم أوردر الراسل <input name="sender_order_ref" value="' + esc(o.sender_order_ref || '') + '"></label>' +
+    '<label>هاتف ثانٍ <input name="phone2" value="' + esc(o.phone2 || '') + '"></label>' +
+    '<label>وصف المحتوى <input name="content_desc" value="' + esc(o.content_desc || '') + '"></label>' +
+    '<label>ملاحظات <input name="notes" value="' + esc(o.notes || '') + '"></label>' +
+    '<label>سبب تعديل مبلغ التحصيل <input name="reason" placeholder="إلزامي للمدير بعد طباعة البوليصة أو الإسناد للمندوب"></label>';
   await showModal({ title: 'تعديل بيانات شحنة', bodyHtml: body, confirmText: 'حفظ التعديل', validate: v => {
     if (!String(v.customer_name || '').trim()) return 'اسم العميل مطلوب.';
     if (!String(v.phone || '').trim()) return 'رقم الهاتف مطلوب.';
@@ -1045,7 +1143,7 @@ async function editOrderFlow(orderId, btn) {
   }, onConfirm: async values => {
     if (!navigator.onLine || sessionExpired) throw new Error('تعديل بيانات الشحنة يحتاج اتصالًا وجلسة نشطة.');
     await withButtonLock(btn, async () => {
-      const r = await ApiClient.post('/api/orders/' + orderId + '/edit', { customer_name: values.customer_name, phone: values.phone, address: values.address, area_id: Number(values.area_id), cod_amount: Number(values.cod_amount), multiplier: Number(values.multiplier), extra_bearer: values.extra_bearer, allow_open: !!values.allow_open, notes: values.notes });
+      const r = await ApiClient.post('/api/orders/' + orderId + '/edit', { customer_name: values.customer_name, phone: values.phone, address: values.address, area_id: Number(values.area_id), cod_amount: Number(values.cod_amount), multiplier: Number(values.multiplier), extra_bearer: values.extra_bearer, allow_open: !!values.allow_open, notes: values.notes, pieces_count: Number(values.pieces_count) || 1, sender_order_ref: values.sender_order_ref || '', phone2: values.phone2 || '', content_desc: values.content_desc || '', reason: values.reason || '' });
       toast(r.refrozen ? 'تم حفظ التعديل وإعادة تجميد الأسعار.' : 'تم حفظ التعديل.');
       await load();
     }, { keepDisabledOnSuccess: true, loadingText: 'جاري حفظ التعديل…' });
@@ -1167,7 +1265,7 @@ async function editClosedTrip(orderId, tripId, btn, tripCourierId) {
   if (!o) return;
   const body = '<p>تعديل الشحنة ' + codeHtml(o.code) + ' داخل قسم مندوب مقفول. سيظهر التعديل في سجل القسم ويُحسب فرق الخزنة.</p>' +
     '<label>سبب التعديل <input name="reason" required placeholder="سبب واضح للتعديل"></label>' +
-    '<label>معامل أجرة المندوب <select name="multiplier"><option value="1">مرة واحدة</option><option value="1.5">مرة ونصف</option><option value="2">مرتين</option><option value="3">ثلاث مرات</option></select></label>' +
+    '<label>أجرة المندوب <select name="multiplier"><option value="1">أجرة عادية</option><option value="1.5">مرة ونص</option><option value="2">مرتين</option><option value="3">ثلاث مرات</option></select></label>' +
     '<label>زيادة المعامل على <select name="extra_bearer"><option value="sender">الراسل</option><option value="company">الشركة</option></select></label>';
   await showModal({ title: 'تعديل رحلة مقفولة', bodyHtml: body, confirmText: 'حفظ التعديل', validate: v => String(v.reason || '').trim() ? '' : 'سبب التعديل مطلوب.', onConfirm: async values => {
     if (!navigator.onLine || sessionExpired) throw new Error('تعديل الرحلة المقفولة يحتاج اتصالًا وجلسة نشطة.');
@@ -1217,6 +1315,11 @@ function updateTripControls() {
   const hasBlockers = previewForSection && ((lastPreview.blockers || []).length || (lastPreview.preview.parcelsMissing || []).length || (lastPreview.preview.pendingEvasions || []).length);
   showBtn.disabled = !trip || !section;
   printBtn.disabled = !previewForSection;
+  const receiptBtn = $('#printCashReceipt');
+  if (receiptBtn) {
+    receiptBtn.disabled = !(previewForSection && section && section.status === 'closed');
+    receiptBtn.title = receiptBtn.disabled ? 'إيصال استلام النقدية يطبع بعد إغلاق قسم المندوب.' : '';
+  }
   cancelBtn.disabled = !section || section.status !== 'awaiting_close' || blocked;
   const emptySection = previewForSection && !(lastPreview.preview.orders || []).length;
   const hasCash = cashEntered();
@@ -1514,27 +1617,18 @@ async function createTripFlow(btn) {
 }
 
 function updateStatementButtons() {
-  const carry = $('#closeStatementCarry');
-  const collect = $('#closeStatementCollect');
-  const payoutClose = $('#closeStatementPayout');
-  const payoutBtn = $('#payoutSender');
+  const settleBtn = $('#settleSender');
   const print = $('#printStatement');
-  if (!carry) return;
+  if (!settleBtn) return;
   const blocked = !navigator.onLine || sessionExpired;
   const has = !!lastStatement;
   const closing = has ? numVal(lastStatement.closing_balance) : 0;
   const rows = has ? (lastStatement.rows || []).length : 0;
   const closedAlready = has && !!lastStatement.statement_id;
-  const availablePayout = has ? numVal(lastStatement.available_payout != null ? lastStatement.available_payout : (closedAlready ? 0 : Math.max(numVal(lastStatement.opening_balance), 0))) : 0;
-  carry.disabled = !has || closedAlready || rows === 0 || closing === 0 || blocked;
-  collect.disabled = !has || closedAlready || rows === 0 || closing >= 0 || blocked;
-  if (payoutClose) payoutClose.disabled = !has || closedAlready || rows === 0 || closing <= 0 || blocked;
-  if (payoutBtn) payoutBtn.disabled = !has || availablePayout <= 0 || blocked;
+  const nothingToSettle = rows === 0 && closing === 0;
+  settleBtn.disabled = !has || closedAlready || nothingToSettle || blocked;
   print.disabled = !has;
-  carry.title = !has ? 'اعرض الكشف أولًا.' : closedAlready ? 'هذا الكشف مغلق بالفعل؛ اعرض الكشف من جديد للفترة التالية.' : rows === 0 ? 'لا توجد شحنات في الكشف.' : closing === 0 ? 'الصافي صفر، لا يوجد مبلغ للترحيل.' : blocked ? 'إغلاق الكشف يحتاج اتصالًا وجلسة نشطة.' : '';
-  collect.title = !has ? 'اعرض الكشف أولًا.' : closedAlready ? 'هذا الكشف مغلق بالفعل.' : closing === 0 ? 'الصافي صفر، لا يوجد مبلغ للتحصيل.' : closing > 0 ? 'التحصيل من الراسل يكون عند الرصيد السالب فقط.' : blocked ? 'إغلاق الكشف يحتاج اتصالًا وجلسة نشطة.' : '';
-  if (payoutClose) payoutClose.title = !has ? 'اعرض الكشف أولًا.' : closedAlready ? 'هذا الكشف مغلق بالفعل.' : closing <= 0 ? 'الصرف يكون عند رصيد موجب فقط.' : blocked ? 'إغلاق الكشف يحتاج اتصالًا وجلسة نشطة.' : '';
-  if (payoutBtn) payoutBtn.title = !has ? 'اعرض الكشف أولًا.' : availablePayout <= 0 ? 'لا يوجد رصيد مرحل موجب متاح للصرف.' : blocked ? 'الصرف يحتاج اتصالًا وجلسة نشطة.' : '';
+  settleBtn.title = !has ? 'اعرض الكشف أولًا.' : closedAlready ? 'هذا الكشف مسوّى بالفعل؛ اعرض الكشف من جديد للفترة التالية.' : nothingToSettle ? 'الرصيد صفر ولا شحنات للتسوية.' : blocked ? 'التسوية تحتاج اتصالًا وجلسة نشطة.' : closing > 0 ? 'سيُصرف الرصيد الموجب للراسل.' : closing < 0 ? 'سيُحصَّل الرصيد السالب من الراسل.' : 'سيُرحَّل الصافي صفر بإغلاق الكشف.';
   const handoverBtn = $('#statementHandoverBtn');
   if (handoverBtn) {
     const returnsReady = has ? numVal(lastStatement.returns_ready_count) : 0;
@@ -1555,7 +1649,7 @@ function renderStatementBox(r) {
     (r.statement_id ? '<p class="muted">كشف مغلق رقم ' + numHtml(r.statement_id) + ' — تنزيل XLSX سيجلب هذا الكشف المغلق نفسه.</p>' : '') +
     (rows.length ? '<div class="table-wrap"><table class="responsive-table"><thead><tr><th>الكود</th><th>الحالة</th><th>قيمة التحصيل</th><th>المحصل</th><th>خدمة مكتب</th><th>صافي الراسل</th><th>ملاحظات</th></tr></thead><tbody>' + rows.map(x => '<tr><td data-label="الكود">' + codeHtml(x.code) + '</td><td data-label="الحالة">' + statusBadge(x.display_status || x.status) + (x.delivery_channel === 'office' ? ' <small>تسليم مكتبي</small>' : '') + '</td><td data-label="قيمة التحصيل">' + moneyHtml(x.cod_amount) + '</td><td data-label="المحصل">' + moneyHtml(x.actual_collected_amount) + '</td><td data-label="خدمة مكتب">' + moneyHtml(x.office_service_fee) + '</td><td data-label="صافي الراسل" class="' + (x.merchant_net < 0 ? 'neg' : '') + '">' + moneyHtml(x.merchant_net) + '</td><td data-label="ملاحظات">' + esc(x.notes || '') + '</td></tr>').join('') + '</tbody></table></div>' : emptyState('لا توجد شحنات في هذا الكشف', 'ستظهر الشحنات بعد إغلاق رحلاتها أو تسليمها مكتبيًا وقبل إدراجها في كشف سابق.')) +
     ((r.payouts || []).length ? '<h4>حركات الصرف الأخيرة</h4>' + r.payouts.map(p => '<div class="audit-row"><span>صرف ' + moneyHtml(p.amount) + (p.note ? ' — ' + esc(p.note) : '') + '<br><small>بواسطة ' + esc(p.created_by || '') + '</small></span><small>' + esc(fmtDate(p.created_at)) + '</small></div>').join('') : '') +
-    (numVal(r.closing_balance) === 0 && rows.length ? '<p class="muted">الصافي صفر، لذلك أزرار الترحيل والتحصيل والصرف معطلة.</p>' : '');
+    (numVal(r.closing_balance) === 0 && rows.length ? '<p class="muted">الصافي صفر؛ التسوية ستغلق الكشف وترحّل صفرًا.</p>' : '');
   updateStatementButtons();
 }
 async function statement(action, btn, opts) {
@@ -1582,27 +1676,27 @@ async function statement(action, btn, opts) {
   try { if (btn) await withButtonLock(btn, run, { keepDisabledOnSuccess: !!action, loadingText: action ? 'جاري إغلاق الكشف…' : 'جاري عرض الكشف…' }); else await run(); }
   catch (e) { toast(e.message, true); if (!action) { setListState('statement', 'error', e); $('#statementBox').innerHTML = errorState('statement', 'تعذر تحميل كشف الراسل'); } if (opts.throwOnError) throw e; }
 }
-async function statementCloseFlow(action, btn) {
-  if (!lastStatement) return toast('اعرض الكشف أولًا.', true);
-  const closing = numVal(lastStatement.closing_balance);
-  if (closing === 0) return toast('الصافي صفر، لا يوجد مبلغ للترحيل أو التحصيل أو الصرف.', true);
-  const label = action === 'collect' ? 'تحصيل الرصيد السالب من الراسل' : action === 'payout' ? 'صرف الرصيد الموجب للراسل كحركة مسجلة' : 'ترحيل الرصيد إلى الفترة التالية';
-  await confirmAction('تأكيد إغلاق الكشف', '<p>سيُغلق كشف ' + esc(merchantName($('#statementSender').value)) + ' مع ' + esc(label) + '.</p><div class="confirm-amount">رصيد الإغلاق: ' + moneyHtml(closing) + '</div>', 'إغلاق الكشف', async () => { await statement(action, btn, { throwOnError: true }); });
-}
-async function payoutFlow(btn) {
+/* تسوية بزر واحد: التأكيد يعرض الحالة المحسوبة، والخادم يقرر المسار من الإشارة. */
+async function settleFlow(btn) {
   const mid = $('#statementSender').value;
   if (!mid) return toast('اختر راسلًا أولًا.', true);
   if (!lastStatement) return toast('اعرض الكشف أولًا.', true);
-  const available = numVal(lastStatement.available_payout);
-  if (!(available > 0)) return toast('لا يوجد رصيد موجب متاح للصرف.', true);
-  await confirmAction('صرف رصيد الراسل', '<p>سيُصرف الرصيد المرحل المتاح للراسل ' + esc(merchantName(mid)) + ' كحركة مسجلة تخصم من رصيده.</p><div class="confirm-amount">المبلغ: ' + moneyHtml(available) + '</div>', 'تنفيذ الصرف', async () => {
+  const closing = numVal(lastStatement.closing_balance);
+  const stateText = closing > 0 ? 'رصيد موجب — سيُصرف للراسل' : closing < 0 ? 'رصيد سالب — سيُحصَّل من الراسل' : 'الصافي صفر — سيُغلق الكشف ويُرحَّل صفر';
+  const body = '<p>تسوية كشف ' + esc(merchantName(mid)) + ': ' + esc(stateText) + '.</p>' +
+    '<div class="confirm-amount">رصيد الإغلاق: ' + moneyHtml(closing) + '</div>' +
+    '<label>طريقة الدفع <select name="payment_method"><option value="cash">نقدي</option><option value="instapay">إنستاباي</option><option value="vodafone_cash">فودافون كاش</option><option value="bank">بنك</option></select></label>' +
+    '<label>رقم مرجع التحويل <input name="payment_reference" placeholder="رقم العملية (اختياري)"></label>';
+  await showModal({ title: 'تسوية حساب الراسل', bodyHtml: body, confirmText: 'تنفيذ التسوية', onConfirm: async values => {
     await withButtonLock(btn, async () => {
-      const r = await ApiClient.post('/api/merchants/' + mid + '/payout', {});
-      toast('تم صرف ' + moneyText(r.amount) + ' للراسل وسُجلت الحركة.');
+      const r = await ApiClient.post('/api/merchants/' + mid + '/settle', { payment_method: values.payment_method, payment_reference: values.payment_reference || '' });
+      toast(r.action === 'payout' ? 'سُوّي الكشف وصُرف ' + moneyText(r.amount) + ' للراسل.' : r.action === 'collect' ? 'سُوّي الكشف وحُصّل ' + moneyText(r.amount) + ' من الراسل.' : 'سُوّي الكشف ورُحّل الصافي صفر.');
+      const closed = { ...lastStatement, statement_id: r.statement_id, closing_balance: r.closing_balance, payout_to_sender: r.payout_to_sender, collection_from_sender: r.collection_from_sender, available_payout: 0 };
       await load();
-      await statement(null, null);
-    }, { keepDisabledOnSuccess: true, loadingText: 'جاري الصرف…' });
-  });
+      lastStatement = closed;
+      renderStatementBox(closed);
+    }, { keepDisabledOnSuccess: true, loadingText: 'جاري التسوية…' });
+  } });
 }
 
 function renderExceptions() {
@@ -1894,7 +1988,7 @@ function renderFollowup() {
         '<label>أو كل مؤجلات راسل <select id="fuConvertMerchant">' + (S.merchants || []).map(m => '<option value="' + m.id + '">' + esc(m.name) + '</option>').join('') + '</select></label>' +
         '<button type="button" data-return-convert-merchant>إرجاع مؤجلات الراسل</button></div>'
       : '';
-    html = list.length ? bulkBar + list.map(o => '<article class="followup-card"><h4>' + (convertible(o) ? '<label><input type="checkbox" class="fuConvertCheck" value="' + o.id + '" aria-label="تحديد الشحنة ' + esc(o.code) + ' للإرجاع"> </label>' : '') + codeHtml(o.code) + ' — ' + esc(o.customer_name) + '</h4><p>' + statusBadge(o.status) + ' — الهاتف: ' + phoneHtml(o.phone) + '</p><p>العنوان: ' + esc(o.address || '—') + ' — المنطقة: ' + esc(areaName(o)) + ' — الراسل: ' + esc(merchantName(o.merchant_id)) + '</p>' + (reasonText(o) ? '<p><strong>' + esc(reasonText(o)) + '</strong></p>' : '') + (o.notes ? '<p>ملاحظات: ' + esc(o.notes) + '</p>' : '') + '<p class="muted">تاريخ الشحنة: ' + esc(fmtDate(o.created_at)) + (o.postpone_count ? ' — مرات التأجيل: ' + numHtml(o.postpone_count) : '') + '</p>' + contactLinks(o) + (convertible(o) ? '<div class="card-actions"><button type="button" class="big" data-return-convert="' + o.id + '">إرجاع للراسل</button></div>' : '') + '</article>').join('') : emptyState(emptyTitle, 'ستظهر الشحنات هنا عند تسجيلها بهذه الحالة مع سببها.');
+    html = list.length ? bulkBar + list.map(o => '<article class="followup-card"><h4>' + (convertible(o) ? '<label><input type="checkbox" class="fuConvertCheck" value="' + o.id + '" aria-label="تحديد الشحنة ' + esc(o.code) + ' للإرجاع"> </label>' : '') + codeHtml(o.code) + ' — ' + esc(o.customer_name) + '</h4><p>' + statusBadge(o.status) + ' — الهاتف: ' + phoneHtml(o.phone) + '</p><p>العنوان: ' + esc(o.address || '—') + ' — المنطقة: ' + esc(areaName(o)) + ' — الراسل: ' + esc(merchantName(o.merchant_id)) + '</p>' + (reasonText(o) ? '<p><strong>' + esc(reasonText(o)) + '</strong></p>' : '') + (o.notes ? '<p>ملاحظات: ' + esc(o.notes) + '</p>' : '') + '<p class="muted">تاريخ الشحنة: ' + esc(fmtDate(o.created_at)) + (o.postpone_count ? ' — مرات التأجيل: ' + numHtml(o.postpone_count) + (o.merchant_max_attempts ? ' من ' + numHtml(o.merchant_max_attempts) : '') : '') + (o.postpone_until ? ' — مؤجلة حتى: ' + esc(o.postpone_until) : '') + '</p>' + contactLinks(o) + (convertible(o) ? '<div class="card-actions"><button type="button" class="big" data-return-convert="' + o.id + '">إرجاع للراسل</button></div>' : '') + '</article>').join('') : emptyState(emptyTitle, 'ستظهر الشحنات هنا عند تسجيلها بهذه الحالة مع سببها.');
   } else {
     const list = decisions.filter(e => matchOrder(orderById(e.order_id)));
     count = list.length;
@@ -2096,6 +2190,7 @@ async function courierStatusFlow(orderId, status, btn) {
     const reasonMap = window.ShippingCalc && window.ShippingCalc.reasonsForStatus ? window.ShippingCalc.reasonsForStatus(status) : STATUS_REASONS;
     const chips = Object.entries(reasonMap).map(([code, label]) => '<label class="reason-chip"><input type="radio" name="status_reason_code" value="' + code + '"> ' + esc(label) + '</label>').join('');
     const body = '<p>الشحنة ' + codeHtml(o.code) + ' — اختر سبب ' + (status === 'postponed' ? 'التأجيل' : 'المرتجع') + ' بلمسة واحدة:</p><div class="reason-chips">' + chips + '</div>' +
+      (status === 'postponed' ? '<label>تاريخ التأجيل (اختياري) <input name="postpone_until" type="date"></label>' : '') +
       '<label>ملاحظة <input name="status_reason_note" placeholder="ملاحظة إضافية (إلزامية عند اختيار أخرى)"></label>';
     await showModal({ title: status === 'postponed' ? 'سبب التأجيل' : 'سبب المرتجع', bodyHtml: body, confirmText: status === 'postponed' ? 'تسجيل التأجيل' : 'تسجيل المرتجع', confirmDisabled: true, onOpen: (overlay, confirmBtn) => {
       const noteInput = overlay.querySelector('[name="status_reason_note"]');
@@ -2125,8 +2220,10 @@ async function recordCourierStatus(o, status, btn, extra) {
       } else {
         const payload = { status, cod_amount_seen: o.cod_amount };
         if (extra && extra.status_reason_code) { payload.status_reason_code = extra.status_reason_code; payload.status_reason_note = extra.status_reason_note || ''; }
+        if (status === 'postponed' && extra && extra.postpone_until) payload.postpone_until = extra.postpone_until;
         await queueEvent(newEvent('order.status', o, payload));
         o.status = status; if (status === 'delivered') o.actual_collected_amount = o.cod_amount;
+        o.postpone_until = status === 'postponed' ? (payload.postpone_until || '') : '';
         if (extra && extra.status_reason_code) { o.status_reason_code = extra.status_reason_code; o.status_reason_note = extra.status_reason_note || ''; }
       }
       o.version = (o.version || 1) + 1;
@@ -2248,8 +2345,12 @@ const IMPORT_FIELDS = [
   { id: 'merchant_name', label: 'الراسل', aliases: ['merchant_name', 'الراسل', 'راسل', 'الحساب', 'المرسل', 'sender', 'merchant'] },
   { id: 'area_name', label: 'المنطقة', aliases: ['area_name', 'المدينة', 'المحافظة', 'المنطقة', 'المسار', 'city', 'area'] },
   { id: 'cod_amount', label: 'قيمة التحصيل', aliases: ['cod_amount', 'السعر', 'تحصيل نقدي', 'التحصيل', 'المبلغ', 'price', 'cod'] },
-  { id: 'multiplier', label: 'معامل أجرة المندوب', aliases: ['multiplier', 'معامل المندوب', 'المعامل', 'معامل'] },
-  { id: 'extra_bearer', label: 'متحمل زيادة المعامل', aliases: ['extra_bearer', 'متحمل الزيادة', 'تحمل الزيادة', 'زيادة المعامل على'] },
+  { id: 'multiplier', label: 'أجرة المندوب', aliases: ['multiplier', 'معامل المندوب', 'المعامل', 'معامل', 'أجرة المندوب'] },
+  { id: 'extra_bearer', label: 'متحمل زيادة الأجرة', aliases: ['extra_bearer', 'متحمل الزيادة', 'تحمل الزيادة', 'زيادة المعامل على'] },
+  { id: 'pieces_count', label: 'عدد القطع', aliases: ['pieces_count', 'عدد القطع', 'القطع', 'عدد الطرود', 'pieces'] },
+  { id: 'sender_order_ref', label: 'رقم أوردر الراسل', aliases: ['sender_order_ref', 'رقم أوردر الراسل', 'رقم الأوردر', 'رقم الطلب', 'مرجع الراسل', 'order ref'] },
+  { id: 'phone2', label: 'هاتف ثانٍ', aliases: ['phone2', 'تليفون ثان', 'هاتف ثان', 'رقم آخر', 'موبايل ثان', 'هاتف آخر'] },
+  { id: 'content_desc', label: 'وصف المحتوى', aliases: ['content_desc', 'وصف المحتوى', 'المحتوى', 'وصف المنتج', 'المنتج', 'content'] },
   { id: 'notes', label: 'ملاحظات', aliases: ['notes', 'الملاحظات', 'ملاحظات', 'ملاحظات الراسل', 'تعليمات خاصة'] },
   { id: 'is_exchange', label: 'طرد مقابل طرد', aliases: ['is_exchange', 'طرد مقابل طرد', 'تبديل', 'exchange'] }
 ];
@@ -2261,10 +2362,18 @@ function normalizeBearerClient(v) {
 function normHeader(h) { return String(h || '').trim().replace(/\s+/g, ' '); }
 function autoImportMapping(headers) {
   const mapping = {};
+  const usedHeaders = new Set();
   headers.forEach(h => {
     const n = normHeader(h);
     for (const field of IMPORT_FIELDS) {
-      if (field.aliases.some(a => normHeader(a) === n || n.includes(normHeader(a)))) { if (!mapping[field.id]) mapping[field.id] = h; break; }
+      if (!mapping[field.id] && field.aliases.some(a => normHeader(a) === n)) { mapping[field.id] = h; usedHeaders.add(h); break; }
+    }
+  });
+  headers.forEach(h => {
+    if (usedHeaders.has(h)) return;
+    const n = normHeader(h);
+    for (const field of IMPORT_FIELDS) {
+      if (!mapping[field.id] && field.aliases.some(a => n.includes(normHeader(a)))) { mapping[field.id] = h; usedHeaders.add(h); break; }
     }
   });
   return mapping;
@@ -2580,17 +2689,30 @@ function bindPasswordToggles(root) {
     };
   });
 }
-/* بوليصات الشحن: حرارية 100×150مم أو A4 بأربع بوليصات، باركود Code128 محلي كـ SVG. */
-function labelHtml(companyName, l) {
+/* بوليصات الشحن: حرارية 100×150مم أو A4 بأربع بوليصات، باركود Code128 محلي كـ SVG.
+   المستند على الطرد «بوليصة شحن» لا فاتورة: لا اسم مندوب ولا أسعار داخلية،
+   واسم الراسل التجاري يظهر «من:» ما لم يخفِه إعداد الراسل. */
+function labelHtml(companyName, l, meta) {
+  meta = meta || {};
   const badges = (l.is_exchange ? '<span class="label-badge">طرد مقابل طرد — استبدال</span>' : '') + (l.allow_open ? '<span class="label-badge">مسموح بالفتح</span>' : '');
+  const codLine = numVal(l.cod_amount) > 0
+    ? '<div class="waybill-cod">مبلغ التحصيل (نيابة عن الراسل): ' + moneyHtml(l.cod_amount) + '</div>'
+    : '<div class="waybill-cod">مدفوع مسبقًا — لا يُحصَّل</div>';
+  const row = (label, value) => '<div class="waybill-row"><span>' + label + '</span><strong>' + value + '</strong></div>';
   return '<div class="waybill">' +
-    '<div class="waybill-head"><strong>' + esc(companyName) + '</strong><span>' + esc(fmtDate(new Date())) + '</span></div>' +
-    '<div class="waybill-barcode">' + ShippingCalc.code128Svg(l.code, { height: 44 }) + '<div class="waybill-code">' + esc(l.code) + '</div></div>' +
-    '<div class="waybill-row"><span>الراسل</span><strong>' + esc(l.merchant_name) + '</strong></div>' +
-    '<div class="waybill-row"><span>العميل</span><strong>' + esc(l.customer_name) + '</strong></div>' +
-    '<div class="waybill-row"><span>الهاتف</span><strong dir="ltr">' + esc(l.phone) + '</strong></div>' +
-    '<div class="waybill-row"><span>المنطقة والعنوان</span><strong>' + esc(l.area_name) + (l.address ? ' — ' + esc(l.address) : '') + '</strong></div>' +
-    '<div class="waybill-cod">مبلغ التحصيل: ' + moneyHtml(l.cod_amount) + '</div>' +
+    '<div class="waybill-head"><strong>' + esc(companyName) + '</strong><span>بوليصة شحن</span><span>' + esc(fmtDate(new Date())) + '</span></div>' +
+    ((meta.hotline || meta.license_no) ? '<div class="waybill-company-meta">' + (meta.hotline ? 'الخط الساخن: ' + esc(meta.hotline) : '') + (meta.hotline && meta.license_no ? ' — ' : '') + (meta.license_no ? 'ترخيص/سجل: ' + esc(meta.license_no) : '') + '</div>' : '') +
+    (l.area_name ? '<div class="waybill-sort">' + esc(l.area_name) + '</div>' : '') +
+    '<div class="waybill-barcode">' + ShippingCalc.code128Svg(l.code, { height: 30 }) + '<div class="waybill-code">' + esc(l.code) + '</div></div>' +
+    (l.from_name ? row('من', esc(l.from_name)) : '') +
+    row('إلى العميل', esc(l.customer_name)) +
+    row('الهاتف', '<span dir="ltr">' + esc(l.phone) + '</span>') +
+    (l.phone2 ? row('هاتف ثانٍ', '<span dir="ltr">' + esc(l.phone2) + '</span>') : '') +
+    row('المنطقة والعنوان', esc(l.area_name) + (l.address ? ' — ' + esc(l.address) : '')) +
+    row('عدد القطع', numHtml(l.pieces_count || 1)) +
+    (l.sender_order_ref ? row('رقم أوردر الراسل', esc(l.sender_order_ref)) : '') +
+    (l.content_desc ? row('المحتوى', esc(l.content_desc)) : '') +
+    codLine +
     (badges ? '<div class="waybill-badges">' + badges + '</div>' : '') +
     (l.notes ? '<div class="waybill-notes">ملاحظات: ' + esc(l.notes) + '</div>' : '') +
     '</div>';
@@ -2603,14 +2725,15 @@ async function printLabels(payload, btn) {
     if (!r.labels.length) return toast('لا شحنات مطابقة لطباعة بوليصاتها.', true);
     const area = $('#printArea');
     area.className = 'print-area labels-' + (r.format === 'a4' ? 'a4' : 'thermal');
-    area.innerHTML = r.labels.map(l => labelHtml(r.company_name, l)).join('');
+    area.innerHTML = r.labels.map(l => labelHtml(r.company_name, l, { hotline: r.hotline || '', license_no: r.license_no || '' })).join('');
     window.print();
     toast('تم تجهيز ' + r.labels.length + ' بوليصة للطباعة.');
   }, { loadingText: 'جاري تجهيز البوليصات…' });
 }
-function printHtml(title, body) {
+function printHtml(title, body, signatures) {
+  const sigs = Array.isArray(signatures) && signatures.length ? signatures : ['توقيع المحاسب', 'توقيع المندوب أو الراسل'];
   $('#printArea').className = 'print-area';
-  $('#printArea').innerHTML = '<div class="print-doc"><header><h1>' + esc((S && S.settings && S.settings.company_name) || 'شركة شحن') + '</h1><h2>' + esc(title) + '</h2><p>' + esc(fmtDate(new Date())) + '</p></header>' + body + '<footer><p>توقيع المحاسب: __________________</p><p>توقيع المندوب أو الراسل: __________________</p></footer></div>';
+  $('#printArea').innerHTML = '<div class="print-doc"><header><h1>' + esc((S && S.settings && S.settings.company_name) || 'شركة شحن') + '</h1><h2>' + esc(title) + '</h2><p>' + esc(fmtDate(new Date())) + '</p></header>' + body + '<footer>' + sigs.map(s => '<p>' + esc(s) + ': __________________</p>').join('') + '</footer></div>';
   window.print();
 }
 
@@ -2679,7 +2802,7 @@ function bindEvents() {
     const fd = new FormData(form);
     try {
       await withButtonLock(submitButton(form), async () => {
-        await ApiClient.post('/api/merchants', { name: fd.get('name'), phone: normalizePhone(fd.get('phone') || '') });
+        await ApiClient.post('/api/merchants', { name: fd.get('name'), phone: normalizePhone(fd.get('phone') || ''), display_name: fd.get('display_name') || '', hide_sender_name: !!fd.get('hide_sender_name'), return_charge_mode: fd.get('return_charge_mode') || 'inherit', max_attempts: fd.get('max_attempts') ? Number(fd.get('max_attempts')) : null });
         form.reset(); toast('تمت إضافة الراسل.'); await load();
       }, { loadingText: 'جاري الإضافة…' });
     } catch (err) { toast(err.message, true); }
@@ -2709,12 +2832,11 @@ function bindEvents() {
     } catch (err) { toast(err.message, true); }
   };
   const orderForm = $('#orderForm');
-  orderForm.elements.area_id.addEventListener('change', () => { orderForm.elements.cod_amount.dataset.manual = ''; updateOrderFeePreview(true); });
-  orderForm.elements.merchant_id.addEventListener('change', () => updateOrderFeePreview(false));
-  orderForm.elements.multiplier.addEventListener('change', () => updateOrderFeePreview(false));
-  orderForm.elements.extra_bearer.addEventListener('change', () => updateOrderFeePreview(false));
-  orderForm.elements.cod_amount.addEventListener('input', e => { e.target.dataset.manual = '1'; updateOrderFeePreview(false); });
-  $('#resetDeliveryFee').onclick = () => { orderForm.elements.cod_amount.dataset.manual = ''; updateOrderFeePreview(true); };
+  orderForm.elements.area_id.addEventListener('change', () => updateOrderFeePreview());
+  orderForm.elements.merchant_id.addEventListener('change', () => updateOrderFeePreview());
+  orderForm.elements.multiplier.addEventListener('change', () => updateOrderFeePreview());
+  orderForm.elements.extra_bearer.addEventListener('change', () => updateOrderFeePreview());
+  orderForm.elements.cod_amount.addEventListener('input', () => updateOrderFeePreview());
   /* شريط الخطوة التالية بعد حفظ شحنة: الكود ونسخه واستلام المخزن وطباعة البوليصة دون بحث. */
   function showOrderNextStep(code, orderId, offline) {
     const box = $('#orderNextStep');
@@ -2740,13 +2862,14 @@ function bindEvents() {
     const form = e.target;
     if (!formPhonesValid(form)) return toast('راجع هاتف العميل قبل حفظ الشحنة.', true);
     const fd = new FormData(form);
-    const effectiveCod = numVal(fd.get('cod_amount')) > 0 ? numVal(fd.get('cod_amount')) : areaDefaultCod();
-    if (effectiveCod <= 0) { form.elements.cod_amount.focus(); return toast('اكتب قيمة التحصيل أو حدد سعرًا افتراضيًا للمنطقة.', true); }
+    if (String(fd.get('cod_amount') ?? '').trim() === '') { form.elements.cod_amount.focus(); return toast('اكتب مبلغ التحصيل صراحة (0 يعني مدفوعًا مسبقًا).', true); }
     const payload = {
       code: String(fd.get('code') || '').trim() || ('S' + Date.now().toString(36).toUpperCase()),
       merchant_id: Number(fd.get('merchant_id')), customer_name: fd.get('customer_name'), phone: normalizePhone(fd.get('phone') || ''),
+      phone2: normalizePhone(fd.get('phone2') || ''),
       address: fd.get('address'), area_id: Number(fd.get('area_id')), cod_amount: fd.get('cod_amount'), multiplier: fd.get('multiplier'),
-      extra_bearer: fd.get('extra_bearer'), is_exchange: !!fd.get('is_exchange'), allow_open: !!fd.get('allow_open'), notes: String(fd.get('notes') || '')
+      extra_bearer: fd.get('extra_bearer'), is_exchange: !!fd.get('is_exchange'), allow_open: !!fd.get('allow_open'), notes: String(fd.get('notes') || ''),
+      pieces_count: Math.max(1, Math.floor(numVal(fd.get('pieces_count'))) || 1), sender_order_ref: String(fd.get('sender_order_ref') || '').trim(), content_desc: String(fd.get('content_desc') || '').trim()
     };
     const photoFile = form.elements.order_photo && form.elements.order_photo.files[0];
     let photoDataUrl = '';
@@ -2793,11 +2916,31 @@ function bindEvents() {
   const archiveFilterEl = $('#archiveFilter');
   if (archiveFilterEl) archiveFilterEl.addEventListener('change', refetchOrders);
   $('#clearOrderFilters').onclick = () => { $('#orderSearch').value = ''; $('#statusFilter').value = ''; $('#senderFilter').value = ''; $('#areaFilter').value = ''; $('#warehousePendingFilter').checked = false; if (custodyFilterEl) custodyFilterEl.value = ''; if (archiveFilterEl) archiveFilterEl.checked = false; refetchOrders(); };
-  /* الإسناد من مكان واحد: إدارة الرحلة. هذا الزر ينقل التحديد إليها فقط. */
-  const goAssignBtn = $('#goAssignSelected');
-  if (goAssignBtn) goAssignBtn.onclick = () => openTripAssign(Array.from(selectedOrders));
+  /* الإسناد بالاسكان من قسم المناديب أو إدارة الرحلة؛ لا زر إسناد محوِّل من شاشة الشحنات. */
   const createTripBtn = $('#createTrip');
   if (createTripBtn) createTripBtn.onclick = e => createTripFlow(e.currentTarget);
+  const scanAssignBtn = $('#scanAssignBtn');
+  if (scanAssignBtn) {
+    const runScanAssign = async () => {
+      const courierId = Number($('#scanAssignCourier').value) || 0;
+      const code = $('#scanAssignCode').value.trim();
+      const resultEl = $('#scanAssignResult');
+      if (!courierId) return toast('اختر المندوب أولًا.', true);
+      if (!code) return toast('امسح أو اكتب كود الشحنة.', true);
+      try {
+        await withButtonLock(scanAssignBtn, async () => {
+          const r = await ApiClient.post('/api/couriers/scan-assign', { courier_user_id: courierId, code });
+          resultEl.textContent = 'أُسندت ' + r.code + ' لقسم المندوب في رحلة ' + r.trip_id + (r.created_trip ? ' (فُتحت رحلة اليوم)' : '') + '.';
+          $('#scanAssignCode').value = '';
+          await load();
+          $('#scanAssignCode').focus();
+        }, { loadingText: 'جاري الإسناد…' });
+      } catch (err) { resultEl.textContent = err.message; toast(err.message, true); }
+    };
+    scanAssignBtn.onclick = runScanAssign;
+    $('#scanAssignCode').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); runScanAssign(); } });
+    $('#couriersOpenOnly').addEventListener('change', renderCouriers);
+  }
   const hybridBtn = $('#hybridSyncBtn');
   if (hybridBtn) hybridBtn.onclick = async () => {
     try {
@@ -2854,13 +2997,28 @@ function bindEvents() {
       '<tr><td>الكاش المطلوب توريده للمكتب</td><td>' + moneyHtml(p.courierRemitToOffice) + '</td></tr>' +
       '<tr><td>المستلم فعليًا</td><td>' + moneyHtml($('#cashReceived').value) + '</td></tr></tbody></table>');
   };
+  const cashReceiptBtn = $('#printCashReceipt');
+  if (cashReceiptBtn) cashReceiptBtn.onclick = async () => {
+    if (!lastPreview) await showClosing(null);
+    const r = lastPreview; if (!r) return;
+    const p = r.preview;
+    const section = p.trip_courier;
+    if (!section || section.status !== 'closed') return toast('إيصال استلام النقدية يطبع بعد إغلاق قسم المندوب.', true);
+    const handed = numVal(section.cash_received);
+    const expected = numVal(p.courierRemitToOffice);
+    const variance = Math.round((handed - expected) * 100) / 100;
+    printHtml('إيصال استلام نقدية — ' + tripTitle(r.trip),
+      '<p>المندوب: ' + esc(section.courier_name || courierName(section.courier_user_id)) + ' — أُغلق القسم بواسطة ' + esc(section.closed_by || '') + ' في ' + esc(fmtDate(section.closed_at)) + '</p><table><tbody>' +
+      '<tr><td>المحصل من العملاء</td><td>' + moneyHtml(p.cashCollected) + '</td></tr>' +
+      '<tr><td>صافي عمولة المندوب</td><td>' + moneyHtml(p.courierDue) + '</td></tr>' +
+      '<tr><td>المطلوب توريده للخزنة</td><td>' + moneyHtml(expected) + '</td></tr>' +
+      '<tr><td>المسلم فعليًا للخزنة</td><td>' + moneyHtml(handed) + '</td></tr>' +
+      '<tr><td>' + (variance < 0 ? 'عجز كاش' : variance > 0 ? 'زيادة كاش' : 'الفرق') + '</td><td>' + moneyHtml(Math.abs(variance)) + '</td></tr></tbody></table>',
+      ['توقيع المندوب', 'توقيع الخزنة']);
+  };
   $('#showStatement').onclick = e => statement(null, e.currentTarget);
-  $('#closeStatementCarry').onclick = e => statementCloseFlow('carry', e.currentTarget);
-  $('#closeStatementCollect').onclick = e => statementCloseFlow('collect', e.currentTarget);
-  const payoutCloseBtn = $('#closeStatementPayout');
-  if (payoutCloseBtn) payoutCloseBtn.onclick = e => statementCloseFlow('payout', e.currentTarget);
-  const payoutBtn = $('#payoutSender');
-  if (payoutBtn) payoutBtn.onclick = e => payoutFlow(e.currentTarget);
+  const settleBtn = $('#settleSender');
+  if (settleBtn) settleBtn.onclick = e => settleFlow(e.currentTarget);
   $('#statementSender').addEventListener('change', () => { lastStatement = null; $('#statementBox').innerHTML = ''; updateStatementButtons(); });
   $('#printStatement').onclick = () => { if (!lastStatement) return toast('اعرض الكشف أولًا.', true); printHtml('كشف حساب راسل — ' + merchantName($('#statementSender').value), $('#statementBox').innerHTML); };
   $('#auditSearch').addEventListener('input', () => { auditPage = 1; scheduleRenderAudit(); });
