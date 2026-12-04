@@ -2881,8 +2881,9 @@ async function api(req, res, url) {
     return send(res, 200, { ok: true, ...progress });
   }
 
-  /* «دوّر على أوردر»: بحث سريع يعرض العهدة والمكان وآخر مسح فورًا. مسح كود دقيق
-     يُعد مسحًا فعليًا فيزيل «مش لاقيه»؛ البحث بالهاتف/الاسم لا يغيّر شيئًا. */
+  /* «دوّر على أوردر»: بحث سريع يعرض العهدة والمكان وآخر مسح فورًا دون تغيير أي
+     شيء؛ البحث ليس دليل رؤية فلا يزيل «مش لاقيه» ولا يحدّث آخر مسح. العلامة
+     تزول بالمسح الفعلي في مسارات التشغيل أو بحسم مدير بسبب مكتوب. */
   if (p === '/api/warehouse/lookup' && req.method === 'GET') {
     if (!requireRole(res, user, ['warehouse', 'office', 'manager'])) return;
     const q = String(url.searchParams.get('q') || '').trim();
@@ -2891,8 +2892,6 @@ async function api(req, res, url) {
     let scanned = false;
     const exact = await findOrderByScannedCode(q);
     if (exact && scannedPieceIndex(q, exact) != null) {
-      scanned = true;
-      await noteOrderScanById(exact, 'locate', user.id);
       rows = [await DB.get('SELECT * FROM orders WHERE id=?', [exact.id])];
     } else {
       const sc = DB.searchClause(q);
@@ -3745,6 +3744,22 @@ async function api(req, res, url) {
     if (raw.not_found) return send(res, 200, { ok: true, duplicate: true, order: await orderRow(raw) });
     await DB.run('UPDATE orders SET not_found=1, not_found_at=?, not_found_by=? WHERE id=?', [custodySqlStamp(), user.name, oid]);
     await audit(user, 'order.not_found', 'order', oid, { not_found: 0 }, { not_found: 1, code: raw.code, custody_status: raw.custody_status });
+    return send(res, 200, { ok: true, order: await orderRow(await DB.get('SELECT * FROM orders WHERE id=?', [oid])) });
+  }
+  /* حسم المدير لعلامة «مش لاقيه» بسبب مكتوب (مثل تسليم يدوي للراسل)؛ المسار
+     اليدوي الوحيد لإزالتها بلا مسح فعلي، مع سجل تدقيق كامل. */
+  const notFoundClearMatch = p.match(/^\/api\/orders\/(\d+)\/not-found-clear$/);
+  if (notFoundClearMatch && req.method === 'POST') {
+    if (!requireRole(res, user, ['manager'])) return;
+    const oid = Number(notFoundClearMatch[1]);
+    const b = await readBody(req);
+    const reason = String(b.reason || b.note || '').trim();
+    if (!reason) return err(res, 400, 'سبب حسم علامة «مش لاقيه» إلزامي.');
+    const raw = await DB.get('SELECT * FROM orders WHERE id=?', [oid]);
+    if (!raw) return err(res, 404, 'شحنة غير موجودة.');
+    if (!raw.not_found) return err(res, 400, 'الشحنة غير معلّمة «مش لاقيه» أصلًا.');
+    await DB.run("UPDATE orders SET not_found=0, not_found_at='', not_found_by='' WHERE id=?", [oid]);
+    await audit(user, 'order.not_found_cleared', 'order', oid, { not_found: 1, not_found_by: raw.not_found_by || '', not_found_at: raw.not_found_at || '' }, { not_found: 0, stage: 'manager_resolution', reason });
     return send(res, 200, { ok: true, order: await orderRow(await DB.get('SELECT * FROM orders WHERE id=?', [oid])) });
   }
   /* حسم المكتب لتعارض عهدة: الطرد وُجد فعليًا بالمخزن وهو متسجل على مندوب.

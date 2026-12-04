@@ -2244,6 +2244,7 @@ function warehouseLookupCardHtml(o) {
     '<p>آخر مسح: ' + (o.last_scan_at ? esc(o.last_scan_label || '') + ' — ' + esc(fmtDate(o.last_scan_at)) + (o.last_scan_by ? ' — بواسطة ' + esc(o.last_scan_by) : '') : 'لا مسح مسجل') + '</p>' +
     '<p>الراسل: ' + esc(merchantName(o.merchant_id)) + ' — المنطقة: ' + esc(areaName(o)) + ' — الهاتف: ' + phoneHtml(o.phone) + (o.external_ref ? ' — باركود الشركة: <bdi dir="ltr">' + esc(o.external_ref) + '</bdi>' : '') + '</p>' +
     '<div class="card-actions"><button type="button" class="big" data-lookup-not-found="' + o.id + '">مش لاقيه</button>' +
+    (o.not_found && S.user && S.user.role === 'manager' ? '<button type="button" class="big" data-lookup-not-found-clear="' + o.id + '">حسم العلامة (مدير)</button>' : '') +
     '<button type="button" class="big" data-lookup-barcode="' + o.id + '">' + (o.external_ref ? 'تغيير باركود الشركة' : 'ربط باركود الشركة') + '</button>' +
     (canRegister ? '<button type="button" class="primary big" data-register-warehouse="' + o.id + '">تسجيل وجوده بالمخزن</button>' : '') + '</div></article>';
 }
@@ -2252,6 +2253,7 @@ function renderWarehouseLookup() {
   if (!box) return;
   box.innerHTML = warehouseLookupResults.length ? warehouseLookupResults.map(warehouseLookupCardHtml).join('') : emptyState('لا نتائج', 'جرّب كود الأوردر أو رقم الهاتف أو جزءًا من اسم العميل.');
   $$('[data-lookup-not-found]', box).forEach(b => b.onclick = () => markNotFound(Number(b.dataset.lookupNotFound), b));
+  $$('[data-lookup-not-found-clear]', box).forEach(b => b.onclick = () => clearNotFoundFlow(Number(b.dataset.lookupNotFoundClear), b));
   $$('[data-register-warehouse]', box).forEach(b => b.onclick = () => registerInWarehouseFlow(Number(b.dataset.registerWarehouse), b));
   $$('[data-lookup-barcode]', box).forEach(b => b.onclick = () => linkBarcodeFlow(Number(b.dataset.lookupBarcode), b));
 }
@@ -2262,6 +2264,21 @@ async function warehouseLookup() {
   const r = await ApiClient.get('/api/warehouse/lookup?q=' + encodeURIComponent(q));
   warehouseLookupResults = r.orders || [];
   renderWarehouseLookup();
+}
+async function clearNotFoundFlow(id, btn) {
+  const o = warehouseLookupResults.find(x => x.id === id) || orderById(id);
+  if (!o) return;
+  const body = '<p>حسم علامة «مش لاقيه» بلا مسح فعلي للمدير فقط، ويُسجل السبب في سجل التدقيق. البحث وحده لا يزيل العلامة.</p>' +
+    '<label>سبب الحسم <input name="reason" required placeholder="مثال: اتسلم للراسل يدوي"></label>';
+  await openActionModal('حسم علامة «مش لاقيه» — ' + o.code, body, 'حسم العلامة', async form => {
+    const reason = form.elements.reason.value.trim();
+    if (!reason) throw new Error('سبب الحسم إلزامي.');
+    await ApiClient.post('/api/orders/' + id + '/not-found-clear', { reason });
+    toast('حُسمت علامة «مش لاقيه» وسُجل السبب.');
+    await loadRouteData('warehouse');
+    await warehouseLookup();
+    renderWarehouse();
+  }, btn);
 }
 async function registerInWarehouseFlow(id, btn) {
   const o = warehouseLookupResults.find(x => x.id === id) || orderById(id);
