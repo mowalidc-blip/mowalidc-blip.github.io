@@ -3558,15 +3558,22 @@ async function api(req, res, url) {
     const statusTime = cairoDateTimeText(raw.status_reason_at || raw.updated_at || raw.created_at);
     const reason = raw.status_reason_code ? ('السبب: ' + (C.statusReasonLabel(raw.status_reason_code) || raw.status_reason_code) + (raw.status_reason_note ? ' — ' + raw.status_reason_note : '')) : '';
     const shortAddress = String(raw.address || '').slice(0, 80);
+    const companyName = (await settingsMap()).company_name || 'شركة شحن';
+    const attemptsRow = await DB.get('SELECT COUNT(*) c FROM trip_orders WHERE order_id=?', [oid]);
+    const attemptsCount = Number(attemptsRow && attemptsRow.c) || 0;
+    const maxAttempts = merchant && merchant.max_attempts != null ? Number(merchant.max_attempts) : null;
     const lines = [
+      companyName,
       'حالة شحنة ' + raw.code + (raw.sender_order_ref ? ' — رقم أوردر الراسل: ' + raw.sender_order_ref : ''),
       'العميل: ' + (raw.customer_name || '—'),
       'الحالة: ' + whatsappStatusText(raw, evasion),
       ...(reason ? [reason] : []),
+      ...(attemptsCount > 0 ? ['المحاولة: ' + attemptsCount + (maxAttempts ? ' من ' + maxAttempts : '')] : []),
       'المنطقة: ' + (area ? area.name : '—') + (shortAddress ? ' — العنوان: ' + shortAddress : ''),
       'مبلغ التحصيل: ' + (raw.prepaid ? 'مدفوع مسبقًا' : C.round2(C.num(raw.cod_amount)) + ' جنيه'),
       ...(statusTime ? ['وقت الحالة: ' + statusTime + ' بتوقيت القاهرة'] : []),
-      ...(raw.status === 'postponed' && raw.postpone_until ? ['مؤجلة حتى: ' + raw.postpone_until] : [])
+      ...(raw.status === 'postponed' && raw.postpone_until ? ['مؤجلة حتى: ' + raw.postpone_until] : []),
+      ...(target === 'sender' && !['delivered', 'partial'].includes(raw.status) ? ['رد بـ 1 لإعادة التوصيل، 2 للإرجاع، 3 لتعديل العنوان'] : [])
     ];
     const message = lines.join('\n');
     const waUrl = 'https://wa.me/' + intl + '?text=' + encodeURIComponent(message);
