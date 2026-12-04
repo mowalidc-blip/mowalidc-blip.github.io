@@ -2747,7 +2747,7 @@ function labelHtml(companyName, l, meta) {
   /* مبلغ التحصيل على القطعة الأولى فقط؛ باقي القطع تابعة حتى لا يُحصَّل المبلغ مرتين. */
   const dependentPiece = l.piece_total && l.piece_total > 1 && l.piece_index > 1;
   const codLine = dependentPiece
-    ? '<div class="waybill-cod">تابعة للشحنة <bdi>' + esc(l.base_code || '') + '</bdi> — التحصيل على القطعة 1 من ' + numHtml(l.piece_total) + '</div>'
+    ? '<div class="waybill-cod">التحصيل على القطعة 1 من ' + numHtml(l.piece_total) + '<div style="font-size:0.55em;font-weight:400">تابعة لـ <bdi>' + esc(l.base_code || '') + '</bdi></div></div>'
     : (!l.prepaid && numVal(l.cod_amount) > 0)
       ? '<div class="waybill-cod"><span class="waybill-cod-label">مبلغ التحصيل (نيابة عن الراسل)</span><span class="waybill-cod-amount">' + moneyHtml(l.cod_amount) + '</span></div>'
       : '<div class="waybill-cod">مدفوع مسبقًا — لا يُحصَّل</div>';
