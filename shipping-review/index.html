@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>سيستم شركة شحن</title>
-<link rel="stylesheet" href="assets/styles.css?v=14">
+<link rel="stylesheet" href="assets/styles.css?v=15">
 </head>
 <body>
 <div id="globalProgress" class="global-progress" aria-hidden="true"><span></span></div>
@@ -104,9 +104,10 @@
               <select name="area_id" required></select>
             </label>
             <label>مبلغ التحصيل من العميل
-              <input name="cod_amount" inputmode="decimal" required placeholder="اكتب المبلغ صراحة — 0 يعني مدفوعًا مسبقًا">
+              <input name="cod_amount" inputmode="decimal" placeholder="اكتب المبلغ صراحة">
               <small class="hint">يُكتب يدويًا ولا يُملأ من سعر المنطقة؛ معاينة الرسوم بالأسفل منفصلة.</small>
             </label>
+            <label class="check"><input name="prepaid" type="checkbox"> مدفوع مسبقًا — لا يُحصَّل من العميل</label>
             <label>أجرة المندوب
               <select name="multiplier"><option value="1">أجرة عادية</option><option value="1.5">مرة ونص</option><option value="2">مرتين</option><option value="3">ثلاث مرات</option></select>
             </label>
@@ -186,11 +187,14 @@
             <option value="closed">مقفول</option>
           </select>
           <label class="check"><input id="warehousePendingFilter" type="checkbox"> بانتظار استلام المخزن فقط</label>
+          <label class="check"><input id="needsReviewFilter" type="checkbox"> محتاجة مراجعة مبلغ التحصيل فقط</label>
           <label class="check"><input id="archiveFilter" type="checkbox"> بحث الأرشيف (كل الفترات)</label>
           <button id="clearOrderFilters" type="button">مسح الفلاتر</button>
           <span id="ordersCount" class="muted"></span>
         </div>
         <div class="inline-form">
+          <button id="newOrderBtn" type="button" class="primary">شحنة جديدة</button>
+          <button id="importExcelBtn" type="button">استيراد Excel</button>
           <span id="selectedCount" class="muted"></span>
         </div>
         <p class="muted">الإسناد بالاسكان من قسم «المناديب» أو من بطاقة «إدارة الرحلة النشطة» في شاشة الرحلات، وللشحنات المستلمة بالمخزن فقط (جاهزة للتوزيع أو مؤجلة بالمخزن).</p>
@@ -272,13 +276,15 @@
     <section id="couriersView" class="view" hidden>
       <section class="card">
         <h3>إسناد بالاسكان</h3>
-        <p class="muted">اختر المندوب وامسح كود شحنة جاهزة بالمخزن؛ تُسند لقسمه في رحلة اليوم النشطة، وتُفتح رحلة اليوم تلقائيًا إن لم توجد.</p>
+        <p class="muted">امسح كود المندوب (C-رقم) لبدء جلسة إسناد له، ثم امسح أكواد الشحنات الجاهزة بالمخزن؛ تُسند لقسمه في رحلة اليوم النشطة. القائمة المنسدلة بديل احتياطي.</p>
+        <div id="scanSession" class="scan-session" aria-live="polite">لا جلسة إسناد نشطة — امسح كود مندوب أو اختره من القائمة.</div>
         <div class="inline-form">
           <select id="scanAssignCourier" aria-label="المندوب"></select>
-          <input id="scanAssignCode" type="text" autocomplete="off" placeholder="امسح أو اكتب كود الشحنة ثم Enter">
+          <input id="scanAssignCode" type="text" autocomplete="off" placeholder="امسح كود المندوب أو الشحنة ثم Enter">
           <button id="scanAssignBtn" type="button" class="primary">إسناد للمندوب</button>
         </div>
         <p id="scanAssignResult" class="scan-result" aria-live="polite"></p>
+        <div class="card-actions"><button id="tripsManageLink" type="button">إدارة الرحلات والتقفيلات</button></div>
       </section>
       <section class="card">
         <h3>المناديب اليوم</h3>
@@ -301,6 +307,7 @@
           <button id="downloadStatementXlsx" type="button">تنزيل كشف XLSX</button>
           <button id="statementHandoverBtn" type="button">إذن تسليم المرتجعات للراسل</button>
         </div>
+        <p id="statementHint" class="muted" aria-live="polite">اعرض الكشف الأول لتفعيل التسوية والطباعة.</p>
         <div id="statementBox" class="report"></div>
       </section>
     </section>
@@ -382,9 +389,10 @@
         <form id="settingsForm" class="form" novalidate>
           <label>اسم الشركة (يظهر على البوليصة) <input name="company_name" placeholder="اسم شركة الشحن"></label>
           <label>الخط الساخن (يظهر على البوليصة) <input name="hotline" placeholder="مثال: 19999"></label>
-          <label>رقم الترخيص أو السجل (يظهر على البوليصة) <input name="license_no" placeholder="اختياري"></label>
-          <label>عمولة التهرب المعتمد
-            <select name="evasion_fee_mode"><option value="full">كاملة</option><option value="half">نصف العمولة</option></select>
+          <label>رقم ترخيص الهيئة القومية للبريد (يظهر على البوليصة) <input name="license_no" placeholder="اختياري"></label>
+          <label>رقم السجل التجاري <input name="commercial_register" placeholder="اختياري — لا يظهر على البوليصة"></label>
+          <label>رسوم الشحنة عند تهرب العميل
+            <select name="evasion_fee_mode"><option value="full">كاملة</option><option value="half">نصف</option><option value="none">بدون</option></select>
           </label>
           <label>المرتجع العادي
             <select name="return_charge"><option value="free">مجاني</option><option value="charged">بشحن على الراسل</option></select>
@@ -417,7 +425,8 @@
           <label>المنطقة أو المحافظة <input name="name" required placeholder="اسم المنطقة"></label>
           <label>أجرة المندوب الأساسية <input name="courier_fee_base" required inputmode="decimal" placeholder="مثال: 40"></label>
           <label>ربح الشركة الأساسي <input name="company_profit_base" required inputmode="decimal" placeholder="مثال: 25"></label>
-          <label>السعر الافتراضي للشحنة <input name="default_cod_amount" inputmode="decimal" placeholder="مثال: 300"></label>
+          <label>المحافظة <input name="governorate" placeholder="مثال: القاهرة"></label>
+          <label>كود الفرز (يُطبع كبيرًا على البوليصة) <input name="sort_code" placeholder="فارغ = توليد تلقائي"></label>
           <button type="submit">إضافة منطقة</button>
         </form>
         <form id="priceForm" class="form compact" novalidate>
@@ -484,7 +493,7 @@
 </div>
 
 <div id="printArea" class="print-area" aria-hidden="true"></div>
-<script src="assets/calc.js?v=14"></script>
-<script src="assets/app.js?v=14"></script>
+<script src="assets/calc.js?v=15"></script>
+<script src="assets/app.js?v=15"></script>
 </body>
 </html>

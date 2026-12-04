@@ -43,14 +43,14 @@ async function ensureSeed() {
         await DB.run(ins, ['warehouse', '01000000006', 'أمين المخزن', 'warehouse', hashPw('warehouse123')]);
       }
       if (!Number((await DB.get('SELECT COUNT(*) c FROM areas')).c)) {
-        const a = 'INSERT INTO areas(name,courier_fee_base,company_profit_base) VALUES(?,?,?)';
-        await DB.run(a, ['القاهرة', 40, 25]); await DB.run(a, ['الجيزة', 45, 25]); await DB.run(a, ['الشرقية', 55, 30]); await DB.run(a, ['البحيرة', 60, 30]);
+        const a = 'INSERT INTO areas(name,courier_fee_base,company_profit_base,sort_code,governorate) VALUES(?,?,?,?,?)';
+        await DB.run(a, ['القاهرة', 40, 25, 'A-01', 'القاهرة']); await DB.run(a, ['الجيزة', 45, 25, 'A-02', 'الجيزة']); await DB.run(a, ['الشرقية', 55, 30, 'A-03', 'الشرقية']); await DB.run(a, ['البحيرة', 60, 30, 'A-04', 'البحيرة']);
       }
       if (!Number((await DB.get('SELECT COUNT(*) c FROM merchants')).c)) {
         await DB.run('INSERT INTO merchants(name,phone) VALUES(?,?)', ['راسل تجريبي أ', '01111111111']);
         await DB.run('INSERT INTO merchants(name,phone) VALUES(?,?)', ['راسل تجريبي ب', '01222222222']);
       }
-      for (const [k, v] of [['evasion_fee_mode', 'full'], ['return_charge', 'free'], ['postponed_policy', 'warehouse'], ['cash_shortage_policy', 'record'], ['company_name', 'شركة شحن'], ['hotline', ''], ['license_no', '']]) {
+      for (const [k, v] of [['evasion_fee_mode', 'full'], ['return_charge', 'free'], ['postponed_policy', 'warehouse'], ['cash_shortage_policy', 'record'], ['company_name', 'شركة شحن'], ['hotline', ''], ['license_no', ''], ['commercial_register', '']]) {
         await DB.run('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO NOTHING', [k, v]);
       }
       await cleanupSessions();
@@ -106,7 +106,7 @@ async function hybridPendingCount() {
 /* دفع من المكتب: حسابات المناديب، المناطق، الرحلات المجمعة وأقسام مناديبها المفتوحة، وقرارات المتابعة. */
 async function hybridBuildPush() {
   const couriers = await DB.all("SELECT username,phone,name,password_hash,active FROM users WHERE role='courier'");
-  const areas = await DB.all('SELECT name,courier_fee_base,company_profit_base,default_cod_amount FROM areas');
+  const areas = await DB.all('SELECT name,courier_fee_base,company_profit_base,default_cod_amount,sort_code,governorate FROM areas');
   const trips = await DB.all(`SELECT t.* FROM trips t
     WHERE t.status='active' OR EXISTS (SELECT 1 FROM trip_couriers tc WHERE tc.trip_id=t.id AND tc.status IN ('active','awaiting_close'))`);
   const sections = await DB.all(`SELECT tc.*, u.username courier_username FROM trip_couriers tc JOIN users u ON u.id=tc.courier_user_id
@@ -128,7 +128,7 @@ async function hybridBuildPush() {
     trip_couriers: sections.map(s => ({ external_ref: tripCourierExternalRef(s.trip_id, s.id), trip_external_ref: tripExternalRef(s.trip_id), courier_username: s.courier_username, status: s.status })),
     orders: orders.map(o => ({
       external_ref: 'ord-' + o.id, code: o.code, customer_name: o.customer_name, phone: o.phone, address: o.address,
-      cod_amount: o.cod_amount, multiplier: o.multiplier, extra_bearer: o.extra_bearer, is_exchange: o.is_exchange, allow_open: o.allow_open || 0,
+      cod_amount: o.cod_amount, prepaid: o.prepaid ? 1 : 0, multiplier: o.multiplier, extra_bearer: o.extra_bearer, is_exchange: o.is_exchange, allow_open: o.allow_open || 0,
       frozen_courier_fee_base: o.frozen_courier_fee_base, frozen_company_profit_base: o.frozen_company_profit_base,
       frozen_courier_fee: o.frozen_courier_fee, frozen_office_service: o.frozen_office_service, frozen_company_profit: o.frozen_company_profit,
       version: o.version || 1,
@@ -278,6 +278,7 @@ if (SYNC_ROLE === 'office') {
       fs.mkdirSync(dayDir, { recursive: true });
       if (!DB.isPg) await DB.exec(`VACUUM INTO '${path.join(dayDir, 'shipping.db').replace(/'/g, "''")}'`);
       await storage.copyUploadsTo(path.join(dayDir, 'uploads'));
+      DB.pruneOldBackups(dir, 14);
       await setSetting('last_daily_backup', dayDir);
     } catch {}
   }, 60 * 60 * 1000).unref?.();
@@ -314,6 +315,10 @@ function moneyWithSettings(o, settings) {
     // ربح الشركة هو الباقي من خدمة المكتب بعد عمولة المندوب الفعلية، حتى تبقى
     // المعادلة مقفولة: المحصل = صافي الراسل + عمولة المندوب + ربح الشركة.
     m.company_earned = C.round2(m.office_charged - m.courier_due);
+  }
+  if (o.status === 'evasion' && o.evasionApproved && settings.evasion_fee_mode === 'none') {
+    /* رسوم شحنة التهرب «بدون»: لا رسم على الراسل ولا أجرة مندوب ولا ربح شركة. */
+    m.courier_due = 0; m.office_charged = 0; m.company_earned = 0; m.merchant_net = 0;
   }
   if (o.status === 'returned' && o.return_snapshot) {
     /* مؤجل حُوّل لمرتجع نهائي من المخزن: اللقطة وقت التحويل هي المرجع لا سياسة
@@ -476,6 +481,7 @@ async function orderRowsBatch(rows) {
       incident_scope: o.incident_scope || '', allow_open: !!o.allow_open, return_snapshot: o.return_snapshot || '',
       pieces_count: Math.max(1, Number(o.pieces_count) || 1), sender_order_ref: o.sender_order_ref || '', phone2: o.phone2 || '', content_desc: o.content_desc || '',
       labels_printed_at: o.labels_printed_at || '', postpone_until: o.postpone_until || '',
+      prepaid: !!o.prepaid, needs_review: !!o.needs_review,
       merchant_return_mode: (merchantModeById.get(o.merchant_id) || {}).return_charge_mode || 'inherit',
       merchant_max_attempts: (merchantModeById.get(o.merchant_id) || {}).max_attempts ?? null,
       incident_trip_id: o.incident_trip_id || null, incident_courier_user_id: o.incident_courier_user_id || null, incident_ledger_id: o.incident_ledger_id || null,
@@ -695,11 +701,28 @@ async function custodyAlerts() {
   };
 }
 
-/* سعر الأوردر: اليدوي إن أُدخل، وإلا السعر الافتراضي للمنطقة. */
+/* مبلغ التحصيل صريح دائمًا: «مدفوع مسبقًا» علامة مستقلة لا صفر غامض،
+   ولا تعويض من سعر المنطقة في أي مسار (يدوي/استيراد/مزامنة). */
 function hasManualPrice(body) { return body.cod_amount !== undefined && body.cod_amount !== null && String(body.cod_amount).trim() !== ''; }
-function resolveCodAmount(body, area) {
-  if (hasManualPrice(body)) return C.num(body.cod_amount);
-  return area ? C.num(area.default_cod_amount) : 0;
+const PREPAID_TEXTS = ['مدفوع مسبقًا', 'مدفوع مسبقا', 'مدفوع مقدما', 'مدفوع مقدمًا', 'prepaid', 'paid'];
+function isPrepaidText(v) { return PREPAID_TEXTS.includes(String(v == null ? '' : v).trim().toLowerCase()); }
+function truthyFlag(v) { return v === 1 || v === true || ['1', 'true', 'نعم', 'yes'].includes(String(v == null ? '' : v).trim().toLowerCase()); }
+/* يعيد {state:'ok'|'missing'|'invalid', cod, prepaid, error} لأي مصدر إدخال. */
+function parseCodInput(body) {
+  const rawCod = body ? body.cod_amount : undefined;
+  const prepaidFlag = truthyFlag(body && body.prepaid) || isPrepaidText(rawCod);
+  if (isPrepaidText(rawCod)) return { state: 'ok', cod: 0, prepaid: 1 };
+  const hasCod = rawCod !== undefined && rawCod !== null && String(rawCod).trim() !== '';
+  if (!hasCod) return prepaidFlag ? { state: 'ok', cod: 0, prepaid: 1 } : { state: 'missing', cod: 0, prepaid: 0 };
+  const cod = C.num(rawCod);
+  if (!(cod >= 0)) return { state: 'invalid', cod: 0, prepaid: 0, error: 'مبلغ التحصيل غير صالح.' };
+  if (prepaidFlag && cod > 0) return { state: 'invalid', cod, prepaid: 1, error: 'لا يجتمع مبلغ تحصيل موجب مع علامة «مدفوع مسبقًا».' };
+  if (cod === 0 && !prepaidFlag) return { state: 'invalid', cod: 0, prepaid: 0, error: 'مبلغ التحصيل صفر دون علامة «مدفوع مسبقًا»؛ اكتب المبلغ أو علّم مدفوعًا مسبقًا.' };
+  return { state: 'ok', cod, prepaid: prepaidFlag ? 1 : 0 };
+}
+function resolveCodAmount(body) {
+  const parsed = parseCodInput(body || {});
+  return parsed.state === 'ok' ? parsed.cod : 0;
 }
 /* تعديل مبلغ التحصيل بعد طباعة البوليصة أو الإسناد لمندوب: مدير فقط وبسبب
    إلزامي يُحفظ في سجل التدقيق؛ قبل الطباعة والإسناد التعديل حر للمكتب. */
@@ -1060,10 +1083,43 @@ async function latestTripLink(orderId) {
     WHERE t.order_id=? AND COALESCE(t.result_status,'')<>'transferred_out' ORDER BY t.id DESC LIMIT 1`, [orderId]);
 }
 async function assignOrder(tid, oid) { return (await assignOrdersBatch(tid, [oid])).assigned === 1; }
+/* بوليصة لكل قطعة تحمل code-i؛ المسح يطبّع اللاحقة لكود الشحنة الأساسي.
+   التطابق التام أولًا حتى لا تُبتلع أكواد أساسية تنتهي برقم. */
+async function findOrderByScannedCode(code) {
+  const exact = await DB.get('SELECT * FROM orders WHERE code=?', [code]);
+  if (exact) return exact;
+  const m = String(code || '').match(/^(.*)-(\d+)$/);
+  if (!m) return null;
+  const base = await DB.get('SELECT * FROM orders WHERE code=?', [m[1]]);
+  if (!base) return null;
+  const idx = Number(m[2]);
+  return idx >= 1 && idx <= Math.max(1, Number(base.pieces_count) || 1) ? base : null;
+}
+async function ordersByScannedCodes(codes) {
+  const map = new Map();
+  const list = [...new Set((codes || []).map(c => String(c).trim()).filter(Boolean))];
+  for (let i = 0; i < list.length; i += 400) {
+    const chunk = list.slice(i, i + 400);
+    (await DB.all('SELECT * FROM orders WHERE code IN (' + placeholders(chunk.length) + ')', chunk)).forEach(r => map.set(String(r.code), r));
+  }
+  const missing = list.filter(c => !map.has(c));
+  const bases = [...new Set(missing.map(c => (c.match(/^(.*)-(\d+)$/) || [])[1]).filter(Boolean))];
+  if (bases.length) {
+    const baseRows = await DB.all('SELECT * FROM orders WHERE code IN (' + placeholders(bases.length) + ')', bases);
+    const byBase = new Map(baseRows.map(r => [String(r.code), r]));
+    for (const c of missing) {
+      const m = c.match(/^(.*)-(\d+)$/);
+      const base = m && byBase.get(m[1]);
+      if (base && Number(m[2]) >= 1 && Number(m[2]) <= Math.max(1, Number(base.pieces_count) || 1)) map.set(c, base);
+    }
+  }
+  return map;
+}
 /* سبب رفض إسناد شحنة واحدة؛ null يعني قابلة للإسناد.
    الإسناد من المخزن فقط: جاهزة للتوزيع أو مؤجلة بالمخزن لإعادة التوزيع. */
 function assignRejection(o, hasActiveLink) {
   if (!o) return 'شحنة غير موجودة في النظام.';
+  if (o.needs_review) return 'الشحنة محتاجة مراجعة مبلغ التحصيل قبل الإسناد؛ اكتب المبلغ أو علّمها مدفوعًا مسبقًا من شاشة الشحنات.';
   if (o.settled || o.statement_id) return 'الشحنة مُسوّاة في كشف راسل مغلق ولا تُسند من جديد.';
   if (hasActiveLink) return 'الشحنة مسندة لرحلة نشطة بالفعل.';
   if (o.custody_status === 'awaiting_pickup') return 'الشحنة بانتظار الاستلام من الراسل؛ استلمها بالمخزن أولًا ثم أسندها.';
@@ -1318,10 +1374,15 @@ async function applyOfficeOrderCreate(user, payload) {
   try { photoName = await resolveOrderPhoto(user, payload); } catch (e) { return { status: 'conflict', reason: e.message }; }
   const phone2Check = payload.phone2 ? validateEgyptianPhone(payload.phone2) : { ok: true, phone: '' };
   if (!phone2Check.ok) return { status: 'conflict', reason: 'رقم الهاتف الثاني غير صحيح.' };
-  const id = await DB.insertId('INSERT INTO orders(code,merchant_id,customer_name,phone,address,area_id,cod_amount,multiplier,extra_bearer,frozen_courier_fee_base,frozen_company_profit_base,frozen_courier_fee,frozen_office_service,frozen_company_profit,is_exchange,allow_open,custody_status,custody_since,notes,order_photo_name,pieces_count,sender_order_ref,phone2,content_desc) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-    [code, payload.merchant_id || null, payload.customer_name || '', phoneCheck.phone, payload.address || '', payload.area_id || null, resolveCodAmount(payload, area), multiplier, extraBearer, frozen.frozen_courier_fee_base, frozen.frozen_company_profit_base, frozen.frozen_courier_fee, frozen.frozen_office_service, frozen.frozen_company_profit, payload.is_exchange ? 1 : 0, payload.allow_open ? 1 : 0, 'awaiting_pickup', custodySqlStamp(), String(payload.notes || ''), photoName, Math.max(1, Math.floor(C.num(payload.pieces_count)) || 1), String(payload.sender_order_ref || '').trim(), phone2Check.phone, String(payload.content_desc || '').trim()]);
-  await audit(user, 'sync.order_create', 'order', id, null, { code, order_photo: !!photoName });
-  return { status: 'applied', result: { id, code } };
+  /* بلا مبلغ تحصيل وبلا علامة مدفوع مسبقًا: تدخل الشحنة مراجعة بمبلغ غير قابل
+     للاستخدام حتى يكتب المكتب المبلغ؛ لا تعويض من سعر المنطقة أبدًا. */
+  const codParsed = parseCodInput(payload);
+  if (codParsed.state === 'invalid') return { status: 'conflict', reason: codParsed.error };
+  const needsReview = codParsed.state === 'missing' ? 1 : 0;
+  const id = await DB.insertId('INSERT INTO orders(code,merchant_id,customer_name,phone,address,area_id,cod_amount,multiplier,extra_bearer,frozen_courier_fee_base,frozen_company_profit_base,frozen_courier_fee,frozen_office_service,frozen_company_profit,is_exchange,allow_open,custody_status,custody_since,notes,order_photo_name,pieces_count,sender_order_ref,phone2,content_desc,prepaid,needs_review) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+    [code, payload.merchant_id || null, payload.customer_name || '', phoneCheck.phone, payload.address || '', payload.area_id || null, codParsed.cod, multiplier, extraBearer, frozen.frozen_courier_fee_base, frozen.frozen_company_profit_base, frozen.frozen_courier_fee, frozen.frozen_office_service, frozen.frozen_company_profit, payload.is_exchange ? 1 : 0, payload.allow_open ? 1 : 0, 'awaiting_pickup', custodySqlStamp(), String(payload.notes || ''), photoName, Math.max(1, Math.floor(C.num(payload.pieces_count)) || 1), String(payload.sender_order_ref || '').trim(), phone2Check.phone, String(payload.content_desc || '').trim(), codParsed.prepaid, needsReview]);
+  await audit(user, 'sync.order_create', 'order', id, null, { code, order_photo: !!photoName, needs_review: !!needsReview });
+  return { status: 'applied', result: { id, code, needs_review: !!needsReview } };
 }
 
 async function applyOfficeWarehouse(user, payload) {
@@ -1422,6 +1483,7 @@ const FIELD_ALIASES = {
   merchant_name: ['merchant_name', 'الراسل', 'راسل', 'الحساب', 'المرسل', 'sender', 'merchant'],
   area_name: ['area_name', 'المدينة', 'المحافظة', 'المنطقة', 'المسار', 'city', 'area'],
   cod_amount: ['cod_amount', 'السعر', 'تحصيل نقدي', 'التحصيل', 'المبلغ', 'price', 'cod'],
+  prepaid: ['prepaid', 'مدفوع مسبقًا', 'مدفوع مسبقا', 'مدفوع مقدمًا', 'حالة الدفع'],
   multiplier: ['multiplier', 'معامل المندوب', 'المعامل', 'معامل'],
   extra_bearer: ['extra_bearer', 'متحمل الزيادة', 'تحمل الزيادة', 'زيادة المعامل على', 'extra bearer'],
   notes: ['notes', 'الملاحظات', 'ملاحظات', 'ملاحظات الراسل', 'تعليمات خاصة', 'note'],
@@ -1494,11 +1556,12 @@ async function validateImportRows(mappedRows) {
     const phoneCheck = validateEgyptianPhone(row.phone || '');
     if (!phoneCheck.ok) errors.push(PHONE_ERROR);
     const area = (row.area_id && areaById.get(Number(row.area_id))) || (row.area_name && areaByName.get(String(row.area_name).trim())) || null;
-    const defaultPrice = area ? C.num(area.default_cod_amount) : 0;
-    const codNum = C.num(row.cod_amount);
-    const effectivePrice = codNum > 0 ? codNum : defaultPrice;
-    if (effectivePrice <= 0) errors.push('السعر صفري أو مفقود.');
-    else if (codNum <= 0) warnings.push('استُخدم السعر الافتراضي للمنطقة.');
+    /* مبلغ التحصيل صريح في الشيت: فارغ = خطأ معاينة، و«مدفوع مسبقًا» مقبول نصًا
+       أو بعمود prepaid؛ لا تعويض من سعر المنطقة أبدًا. */
+    const codParsed = parseCodInput(row);
+    const effectivePrice = codParsed.cod;
+    if (codParsed.state === 'missing') errors.push('مبلغ التحصيل فارغ؛ اكتب المبلغ أو «مدفوع مسبقًا».');
+    else if (codParsed.state === 'invalid') errors.push(codParsed.error);
     if (row.merchant_name && !merchantNames.has(String(row.merchant_name).trim())) warnings.push('راسل جديد سيُنشأ عند الاستيراد: ' + row.merchant_name);
     if (row.area_name && !area) warnings.push('منطقة جديدة ستُنشأ عند الاستيراد: ' + row.area_name);
     let multiplier = 1;
@@ -1515,7 +1578,7 @@ async function validateImportRows(mappedRows) {
     }
     const phone2Check = row.phone2 ? validateEgyptianPhone(row.phone2) : { ok: true, phone: '' };
     if (!phone2Check.ok) errors.push('رقم الهاتف الثاني غير صحيح.');
-    return { row: i + 1, code, valid: errors.length === 0, errors, warnings, phone: phoneCheck.phone, phone2: phone2Check.phone, cod_amount: effectivePrice, merchant_name: row.merchant_name || '', area_name: row.area_name || '', multiplier, extra_bearer: extraBearer, notes: String(row.notes || ''), pieces_count: piecesCount, sender_order_ref: String(row.sender_order_ref || '').trim(), content_desc: String(row.content_desc || '').trim() };
+    return { row: i + 1, code, valid: errors.length === 0, errors, warnings, phone: phoneCheck.phone, phone2: phone2Check.phone, cod_amount: effectivePrice, prepaid: codParsed.prepaid, merchant_name: row.merchant_name || '', area_name: row.area_name || '', multiplier, extra_bearer: extraBearer, notes: String(row.notes || ''), pieces_count: piecesCount, sender_order_ref: String(row.sender_order_ref || '').trim(), content_desc: String(row.content_desc || '').trim() };
   });
   const invalid = details.filter(d => !d.valid);
   return {
@@ -1548,6 +1611,10 @@ async function importMappedRows(user, mappedRows) {
     const newAreaNames = [...new Set(valid.map(x => String(x.row.area_name || '').trim()).filter(name => name && !areaByName.has(name)))];
     if (newAreaNames.length) {
       await bulkInsert('areas', ['name', 'courier_fee_base', 'company_profit_base'], newAreaNames.map(name => [name, 40, 25]));
+      for (const name of newAreaNames) {
+        const createdArea = await DB.get('SELECT id FROM areas WHERE name=?', [name]);
+        if (createdArea) await DB.run('UPDATE areas SET sort_code=? WHERE id=?', ['A-' + String(createdArea.id).padStart(2, '0'), createdArea.id]);
+      }
       areaByName = new Map((await DB.all('SELECT * FROM areas')).map(a => [String(a.name).trim(), a]));
     }
     /* دفعة استلام لكل راسل في هذا الاستيراد: المتوقع من الشيت مقابل المستلم فعليًا بالمخزن،
@@ -1572,9 +1639,9 @@ async function importMappedRows(user, mappedRows) {
       const batch = batchByMerchant.get(merchantId || 0);
       const area = areaId ? areaById.get(areaId) : null;
       const frozen = C.freezeFromArea({ multiplier: detail.multiplier, extraBearer: detail.extra_bearer }, C.effectiveAreaPricing(area, merchantId && areaId ? prices.get(merchantId + ':' + areaId) : null));
-      return [detail.code, merchantId, row.customer_name || '', detail.phone, row.address || '', areaId, detail.cod_amount, detail.multiplier, detail.extra_bearer, frozen.frozen_courier_fee_base, frozen.frozen_company_profit_base, frozen.frozen_courier_fee, frozen.frozen_office_service, frozen.frozen_company_profit, row.is_exchange ? 1 : 0, row.allow_open ? 1 : 0, 'awaiting_pickup', stamp, batch ? batch.id : null, detail.notes || '', detail.pieces_count || 1, detail.sender_order_ref || '', detail.phone2 || '', detail.content_desc || ''];
+      return [detail.code, merchantId, row.customer_name || '', detail.phone, row.address || '', areaId, detail.cod_amount, detail.multiplier, detail.extra_bearer, frozen.frozen_courier_fee_base, frozen.frozen_company_profit_base, frozen.frozen_courier_fee, frozen.frozen_office_service, frozen.frozen_company_profit, row.is_exchange ? 1 : 0, row.allow_open ? 1 : 0, 'awaiting_pickup', stamp, batch ? batch.id : null, detail.notes || '', detail.pieces_count || 1, detail.sender_order_ref || '', detail.phone2 || '', detail.content_desc || '', detail.prepaid ? 1 : 0, 0];
     });
-    created = await bulkInsert('orders', ['code', 'merchant_id', 'customer_name', 'phone', 'address', 'area_id', 'cod_amount', 'multiplier', 'extra_bearer', 'frozen_courier_fee_base', 'frozen_company_profit_base', 'frozen_courier_fee', 'frozen_office_service', 'frozen_company_profit', 'is_exchange', 'allow_open', 'custody_status', 'custody_since', 'intake_batch_id', 'notes', 'pieces_count', 'sender_order_ref', 'phone2', 'content_desc'], values);
+    created = await bulkInsert('orders', ['code', 'merchant_id', 'customer_name', 'phone', 'address', 'area_id', 'cod_amount', 'multiplier', 'extra_bearer', 'frozen_courier_fee_base', 'frozen_company_profit_base', 'frozen_courier_fee', 'frozen_office_service', 'frozen_company_profit', 'is_exchange', 'allow_open', 'custody_status', 'custody_since', 'intake_batch_id', 'notes', 'pieces_count', 'sender_order_ref', 'phone2', 'content_desc', 'prepaid', 'needs_review'], values);
     createdCodes = valid.map(({ detail }) => detail.code);
     importBatches = [...batchByMerchant.values()].map(batch => ({
       merchant_id: batch.merchantId, batch_id: batch.id, count: batch.count,
@@ -1663,8 +1730,8 @@ async function api(req, res, url) {
         const areaByName = new Map();
         for (const a of b.areas || []) {
           let row = await DB.get('SELECT id FROM areas WHERE name=?', [a.name]);
-          if (!row) { const id = await DB.insertId('INSERT INTO areas(name,courier_fee_base,company_profit_base,default_cod_amount) VALUES(?,?,?,?)', [a.name, a.courier_fee_base || 0, a.company_profit_base || 0, a.default_cod_amount || 0]); row = { id }; }
-          else await DB.run('UPDATE areas SET courier_fee_base=?,company_profit_base=?,default_cod_amount=? WHERE id=?', [a.courier_fee_base || 0, a.company_profit_base || 0, a.default_cod_amount || 0, row.id]);
+          if (!row) { const id = await DB.insertId('INSERT INTO areas(name,courier_fee_base,company_profit_base,default_cod_amount,sort_code,governorate) VALUES(?,?,?,?,?,?)', [a.name, a.courier_fee_base || 0, a.company_profit_base || 0, a.default_cod_amount || 0, String(a.sort_code || '').trim(), String(a.governorate || '').trim()]); if (!String(a.sort_code || '').trim()) await DB.run('UPDATE areas SET sort_code=? WHERE id=?', ['A-' + String(id).padStart(2, '0'), id]); row = { id }; }
+          else await DB.run('UPDATE areas SET courier_fee_base=?,company_profit_base=?,default_cod_amount=?,sort_code=?,governorate=? WHERE id=?', [a.courier_fee_base || 0, a.company_profit_base || 0, a.default_cod_amount || 0, String(a.sort_code || '').trim() || ('A-' + String(row.id).padStart(2, '0')), String(a.governorate || '').trim(), row.id]);
           areaByName.set(a.name, row.id);
         }
         const merchantByName = new Map();
@@ -1716,12 +1783,12 @@ async function api(req, res, url) {
           const cloudStatus = ['lost', 'damaged'].includes(o.status) ? o.status : 'withCourier';
           const cloudCustody = o.status === 'lost' ? 'closed' : o.status === 'damaged' ? 'warehouse_return_final' : 'with_courier';
           if (!row) {
-            const id = await DB.insertId('INSERT INTO orders(code,merchant_id,customer_name,phone,address,area_id,cod_amount,status,multiplier,extra_bearer,frozen_courier_fee_base,frozen_company_profit_base,frozen_courier_fee,frozen_office_service,frozen_company_profit,current_trip_id,current_trip_courier_id,version,is_exchange,custody_status,custody_since,external_ref,notes,status_reason_code,status_reason_note,incident_type,incident_bearer,incident_amount,incident_note,allow_open,incident_scope) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-              [o.code, merchantByName.get(o.merchant_name), o.customer_name || '', o.phone || '', o.address || '', areaId, o.cod_amount || 0, cloudStatus, o.multiplier || 1, o.extra_bearer || 'sender', o.frozen_courier_fee_base ?? null, o.frozen_company_profit_base ?? null, o.frozen_courier_fee ?? null, o.frozen_office_service ?? null, o.frozen_company_profit ?? null, tid, sectionId, o.version || 1, o.is_exchange ? 1 : 0, cloudCustody, custodySqlStamp(), o.external_ref, o.notes || '', o.status_reason_code || '', o.status_reason_note || '', o.incident_type || '', o.incident_bearer || '', o.incident_amount || 0, o.incident_note || '', o.allow_open ? 1 : 0, o.incident_scope || '']);
+            const id = await DB.insertId('INSERT INTO orders(code,merchant_id,customer_name,phone,address,area_id,cod_amount,status,multiplier,extra_bearer,frozen_courier_fee_base,frozen_company_profit_base,frozen_courier_fee,frozen_office_service,frozen_company_profit,current_trip_id,current_trip_courier_id,version,is_exchange,custody_status,custody_since,external_ref,notes,status_reason_code,status_reason_note,incident_type,incident_bearer,incident_amount,incident_note,allow_open,incident_scope,prepaid) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+              [o.code, merchantByName.get(o.merchant_name), o.customer_name || '', o.phone || '', o.address || '', areaId, o.cod_amount || 0, cloudStatus, o.multiplier || 1, o.extra_bearer || 'sender', o.frozen_courier_fee_base ?? null, o.frozen_company_profit_base ?? null, o.frozen_courier_fee ?? null, o.frozen_office_service ?? null, o.frozen_company_profit ?? null, tid, sectionId, o.version || 1, o.is_exchange ? 1 : 0, cloudCustody, custodySqlStamp(), o.external_ref, o.notes || '', o.status_reason_code || '', o.status_reason_note || '', o.incident_type || '', o.incident_bearer || '', o.incident_amount || 0, o.incident_note || '', o.allow_open ? 1 : 0, o.incident_scope || '', o.prepaid ? 1 : 0]);
             row = { id };
           } else {
-            await DB.run('UPDATE orders SET customer_name=?,phone=?,address=?,area_id=?,cod_amount=?,multiplier=?,extra_bearer=?,frozen_courier_fee_base=?,frozen_company_profit_base=?,frozen_courier_fee=?,frozen_office_service=?,frozen_company_profit=?,current_trip_id=?,current_trip_courier_id=?,version=?,is_exchange=?,notes=?,status_reason_code=?,status_reason_note=?,incident_type=?,incident_bearer=?,incident_amount=?,incident_note=?,allow_open=?,incident_scope=?,status=CASE WHEN ? IN (?,?) THEN ? ELSE status END,custody_status=CASE WHEN ? IN (?,?) THEN ? ELSE custody_status END,updated_at=CURRENT_TIMESTAMP WHERE id=?',
-              [o.customer_name || '', o.phone || '', o.address || '', areaId, o.cod_amount || 0, o.multiplier || 1, o.extra_bearer || 'sender', o.frozen_courier_fee_base ?? null, o.frozen_company_profit_base ?? null, o.frozen_courier_fee ?? null, o.frozen_office_service ?? null, o.frozen_company_profit ?? null, tid, sectionId, o.version || 1, o.is_exchange ? 1 : 0, o.notes || '', o.status_reason_code || '', o.status_reason_note || '', o.incident_type || '', o.incident_bearer || '', o.incident_amount || 0, o.incident_note || '', o.allow_open ? 1 : 0, o.incident_scope || '', o.status, 'lost', 'damaged', cloudStatus, o.status, 'lost', 'damaged', cloudCustody, row.id]);
+            await DB.run('UPDATE orders SET customer_name=?,phone=?,address=?,area_id=?,cod_amount=?,prepaid=?,multiplier=?,extra_bearer=?,frozen_courier_fee_base=?,frozen_company_profit_base=?,frozen_courier_fee=?,frozen_office_service=?,frozen_company_profit=?,current_trip_id=?,current_trip_courier_id=?,version=?,is_exchange=?,notes=?,status_reason_code=?,status_reason_note=?,incident_type=?,incident_bearer=?,incident_amount=?,incident_note=?,allow_open=?,incident_scope=?,status=CASE WHEN ? IN (?,?) THEN ? ELSE status END,custody_status=CASE WHEN ? IN (?,?) THEN ? ELSE custody_status END,updated_at=CURRENT_TIMESTAMP WHERE id=?',
+              [o.customer_name || '', o.phone || '', o.address || '', areaId, o.cod_amount || 0, o.prepaid ? 1 : 0, o.multiplier || 1, o.extra_bearer || 'sender', o.frozen_courier_fee_base ?? null, o.frozen_company_profit_base ?? null, o.frozen_courier_fee ?? null, o.frozen_office_service ?? null, o.frozen_company_profit ?? null, tid, sectionId, o.version || 1, o.is_exchange ? 1 : 0, o.notes || '', o.status_reason_code || '', o.status_reason_note || '', o.incident_type || '', o.incident_bearer || '', o.incident_amount || 0, o.incident_note || '', o.allow_open ? 1 : 0, o.incident_scope || '', o.status, 'lost', 'damaged', cloudStatus, o.status, 'lost', 'damaged', cloudCustody, row.id]);
           }
           const link = await DB.get("SELECT id,trip_courier_id FROM trip_orders WHERE trip_id=? AND order_id=? AND COALESCE(result_status,'')<>'transferred_out' ORDER BY id DESC LIMIT 1", [tid, row.id]);
           if (!link) await DB.run('INSERT INTO trip_orders(trip_id,trip_courier_id,order_id) VALUES(?,?,?)', [tid, sectionId, row.id]);
@@ -2038,7 +2105,7 @@ async function api(req, res, url) {
       if (shortage > 0) alerts.push({ code: 'shortage', label: 'عجز كاش ' + shortage + ' جنيه' });
       if (oldParcels > 0) alerts.push({ code: 'old_parcels', label: oldParcels + ' طرد معه من أكثر من يوم' });
       return {
-        courier_user_id: c.id, name: c.name, phone: c.phone || '',
+        courier_user_id: c.id, scan_code: 'C-' + c.id, name: c.name, phone: c.phone || '',
         out_today: out, delivered, partial, postponed, returned,
         with_him: withHim, old_parcels: oldParcels,
         progress_pct: out ? Math.round((finished / out) * 100) : 0,
@@ -2066,7 +2133,7 @@ async function api(req, res, url) {
     if (!code) return err(res, 400, 'امسح أو اكتب كود الشحنة.');
     const courier = await DB.get("SELECT id FROM users WHERE id=? AND role='courier' AND active=1", [courierId]);
     if (!courier) return err(res, 400, 'مندوب غير صالح أو معطّل.');
-    const order = await DB.get('SELECT * FROM orders WHERE code=?', [code]);
+    const order = await findOrderByScannedCode(code);
     if (!order) return err(res, 404, 'لا شحنة بهذا الكود: ' + code);
     const link = await activeTripLink(order.id);
     const rejection = assignRejection(order, !!link);
@@ -2140,6 +2207,7 @@ async function api(req, res, url) {
     if (url.searchParams.get('settled') === '1') where.push('settled=1');
     if (url.searchParams.get('settled') === '0') where.push('settled=0');
     if (url.searchParams.get('warehouse_pending') === '1') where.push(WAREHOUSE_PENDING_SQL);
+    if (url.searchParams.get('needs_review') === '1') where.push('needs_review=1');
     const stale = url.searchParams.get('stale');
     const sinceExpr = "CASE WHEN custody_since='' OR custody_since IS NULL THEN created_at ELSE custody_since END";
     if (stale === 'yellow') { where.push("custody_status IN ('awaiting_pickup','warehouse_ready','with_courier','warehouse_postponed') AND " + sinceExpr + '<=? AND ' + sinceExpr + '>?'); params.push(custodySqlStamp(24 * 3600000), custodySqlStamp(48 * 3600000)); }
@@ -2196,19 +2264,15 @@ async function api(req, res, url) {
     const ids = Array.isArray(b.order_ids) ? b.order_ids.map(Number).filter(n => Number.isFinite(n) && n > 0) : [];
     if (!codes.length && !ids.length) return err(res, 400, 'اكتب كود شحنة واحدًا على الأقل أو الصق قائمة أكواد.');
     const rows = [];
-    if (codes.length) {
-      for (let i = 0; i < codes.length; i += 400) {
-        const chunk = codes.slice(i, i + 400);
-        rows.push(...await DB.all('SELECT * FROM orders WHERE code IN (' + placeholders(chunk.length) + ')', chunk));
-      }
-    }
+    const scannedByCode = codes.length ? await ordersByScannedCodes(codes) : new Map();
+    rows.push(...[...new Map([...scannedByCode.values()].map(r => [r.id, r])).values()]);
     if (ids.length) {
       for (let i = 0; i < ids.length; i += 400) {
         const chunk = ids.slice(i, i + 400);
         rows.push(...await DB.all('SELECT * FROM orders WHERE id IN (' + placeholders(chunk.length) + ')', chunk));
       }
     }
-    const byCode = new Map(rows.map(r => [String(r.code), r]));
+    const byCode = scannedByCode;
     const byId = new Map(rows.map(r => [r.id, r]));
     const sectionByOrder = await warehouseSectionStatuses(rows.map(r => r.id));
     const results = [];
@@ -2270,15 +2334,13 @@ async function api(req, res, url) {
     const ids = Array.isArray(b.order_ids) ? b.order_ids.map(Number).filter(n => Number.isFinite(n) && n > 0) : [];
     if (!codes.length && !ids.length) return err(res, 400, 'امسح كود شحنة واحدًا على الأقل في محضر الاستلام.');
     const rows = [];
-    for (let i = 0; i < codes.length; i += 400) {
-      const chunk = codes.slice(i, i + 400);
-      rows.push(...await DB.all('SELECT * FROM orders WHERE code IN (' + placeholders(chunk.length) + ')', chunk));
-    }
+    const scannedByCode = codes.length ? await ordersByScannedCodes(codes) : new Map();
+    rows.push(...[...new Map([...scannedByCode.values()].map(r => [r.id, r])).values()]);
     for (let i = 0; i < ids.length; i += 400) {
       const chunk = ids.slice(i, i + 400);
       rows.push(...await DB.all('SELECT * FROM orders WHERE id IN (' + placeholders(chunk.length) + ')', chunk));
     }
-    const byCode = new Map(rows.map(r => [String(r.code), r]));
+    const byCode = scannedByCode;
     const byId = new Map(rows.map(r => [r.id, r]));
     const results = [];
     const receiveIds = [];
@@ -2494,7 +2556,8 @@ async function api(req, res, url) {
   if (p === '/api/settings' && req.method === 'PUT') {
     if (!requireRole(res, user, ['manager'])) return;
     const b = await readBody(req);
-    for (const k of ['evasion_fee_mode', 'return_charge', 'postponed_policy', 'cash_shortage_policy', 'company_name', 'hotline', 'license_no']) {
+    if (b.evasion_fee_mode !== undefined && !['full', 'half', 'none'].includes(String(b.evasion_fee_mode))) return err(res, 400, 'رسوم الشحنة عند تهرب العميل: كاملة أو نصف أو بدون.');
+    for (const k of ['evasion_fee_mode', 'return_charge', 'postponed_policy', 'cash_shortage_policy', 'company_name', 'hotline', 'license_no', 'commercial_register']) {
       if (b[k] !== undefined) await DB.run('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', [k, String(b[k])]);
     }
     await audit(user, 'settings.update', 'settings', '', null, b);
@@ -2528,8 +2591,10 @@ async function api(req, res, url) {
   if (p === '/api/areas' && req.method === 'POST') {
     if (!requireRole(res, user, ['office', 'manager'])) return;
     const b = await readBody(req); if (!String(b.name || '').trim()) return err(res, 400, 'اسم المنطقة مطلوب.');
-    const id = await DB.insertId('INSERT INTO areas(name,courier_fee_base,company_profit_base,default_cod_amount) VALUES(?,?,?,?)', [b.name, C.num(b.courier_fee_base), C.num(b.company_profit_base), C.num(b.default_cod_amount ?? b.default_price ?? b.default_cod)]);
-    return send(res, 200, { ok: true, id });
+    const id = await DB.insertId('INSERT INTO areas(name,courier_fee_base,company_profit_base,default_cod_amount,sort_code,governorate) VALUES(?,?,?,?,?,?)', [b.name, C.num(b.courier_fee_base), C.num(b.company_profit_base), C.num(b.default_cod_amount ?? b.default_price ?? b.default_cod), String(b.sort_code || '').trim(), String(b.governorate || '').trim()]);
+    /* كود فرز قصير يُولّد تلقائيًا عند الإنشاء وقابل للتعديل لاحقًا. */
+    if (!String(b.sort_code || '').trim()) await DB.run('UPDATE areas SET sort_code=? WHERE id=?', ['A-' + String(id).padStart(2, '0'), id]);
+    return send(res, 200, { ok: true, id, area: await DB.get('SELECT * FROM areas WHERE id=?', [id]) });
   }
   const areaMatch = p.match(/^\/api\/areas\/(\d+)$/);
   if (areaMatch && (req.method === 'PUT' || req.method === 'PATCH' || req.method === 'POST')) {
@@ -2537,10 +2602,12 @@ async function api(req, res, url) {
     const area = await DB.get('SELECT * FROM areas WHERE id=?', [Number(areaMatch[1])]);
     if (!area) return err(res, 404, 'منطقة غير موجودة.');
     const b = await readBody(req);
-    await DB.run('UPDATE areas SET name=?, courier_fee_base=?, company_profit_base=?, default_cod_amount=? WHERE id=?',
+    await DB.run('UPDATE areas SET name=?, courier_fee_base=?, company_profit_base=?, default_cod_amount=?, sort_code=?, governorate=? WHERE id=?',
       [String(b.name || area.name), b.courier_fee_base != null ? C.num(b.courier_fee_base) : area.courier_fee_base,
        b.company_profit_base != null ? C.num(b.company_profit_base) : area.company_profit_base,
-       (b.default_cod_amount ?? b.default_price ?? b.default_cod) != null ? C.num(b.default_cod_amount ?? b.default_price ?? b.default_cod) : (area.default_cod_amount || 0), area.id]);
+       (b.default_cod_amount ?? b.default_price ?? b.default_cod) != null ? C.num(b.default_cod_amount ?? b.default_price ?? b.default_cod) : (area.default_cod_amount || 0),
+       b.sort_code !== undefined ? (String(b.sort_code || '').trim() || ('A-' + String(area.id).padStart(2, '0'))) : (area.sort_code || ('A-' + String(area.id).padStart(2, '0'))),
+       b.governorate !== undefined ? String(b.governorate || '').trim() : (area.governorate || ''), area.id]);
     await audit(user, 'area.update', 'area', area.id, area, b);
     return send(res, 200, { ok: true, area: await DB.get('SELECT * FROM areas WHERE id=?', [area.id]) });
   }
@@ -2586,28 +2653,41 @@ async function api(req, res, url) {
     if (!ids.length && !codes.length) return err(res, 400, 'اختر شحنات لطباعة بوليصاتها.');
     if (ids.length + codes.length > 500) return err(res, 400, 'دفعة البوليصات بحد أقصى 500 شحنة.');
     let rows = [];
-    if (ids.length) rows = rows.concat(await DB.all('SELECT o.*, m.name merchant_name, m.display_name merchant_display_name, m.hide_sender_name, a.name area_name FROM orders o LEFT JOIN merchants m ON m.id=o.merchant_id LEFT JOIN areas a ON a.id=o.area_id WHERE o.id IN (' + placeholders(ids.length) + ')', ids));
-    if (codes.length) rows = rows.concat(await DB.all('SELECT o.*, m.name merchant_name, m.display_name merchant_display_name, m.hide_sender_name, a.name area_name FROM orders o LEFT JOIN merchants m ON m.id=o.merchant_id LEFT JOIN areas a ON a.id=o.area_id WHERE o.code IN (' + placeholders(codes.length) + ')', codes));
+    if (ids.length) rows = rows.concat(await DB.all('SELECT o.*, m.name merchant_name, m.display_name merchant_display_name, m.hide_sender_name, a.name area_name, a.sort_code area_sort_code, a.governorate area_governorate FROM orders o LEFT JOIN merchants m ON m.id=o.merchant_id LEFT JOIN areas a ON a.id=o.area_id WHERE o.id IN (' + placeholders(ids.length) + ')', ids));
+    if (codes.length) rows = rows.concat(await DB.all('SELECT o.*, m.name merchant_name, m.display_name merchant_display_name, m.hide_sender_name, a.name area_name, a.sort_code area_sort_code, a.governorate area_governorate FROM orders o LEFT JOIN merchants m ON m.id=o.merchant_id LEFT JOIN areas a ON a.id=o.area_id WHERE o.code IN (' + placeholders(codes.length) + ')', codes));
     const byId = new Map(rows.map(r => [r.id, r]));
-    const ordered = ids.length ? ids.map(id => byId.get(id)).filter(Boolean) : codes.map(c => rows.find(r => r.code === c)).filter(Boolean);
+    const orderedAll = ids.length ? ids.map(id => byId.get(id)).filter(Boolean) : codes.map(c => rows.find(r => r.code === c)).filter(Boolean);
+    /* شحنة محتاجة مراجعة مبلغ التحصيل لا تُطبع بوليصتها حتى يحسم المكتب مبلغها. */
+    const reviewBlocked = orderedAll.filter(o => o.needs_review);
+    const ordered = orderedAll.filter(o => !o.needs_review);
+    if (!ordered.length && reviewBlocked.length) return err(res, 400, 'الشحنات المختارة محتاجة مراجعة مبلغ التحصيل قبل طباعة البوليصة: ' + reviewBlocked.map(o => o.code).join('، '));
     /* حمولة البوليصة حقول طباعة فقط: لا هاتف/عنوان راسل ولا اسم مندوب ولا أسعار داخلية.
-       اسم العرض التجاري للراسل يظهر «من:» ويُخفى تمامًا عند hide_sender_name. */
-    const labels = ordered.map(o => ({
-      id: o.id, code: o.code,
-      from_name: o.hide_sender_name ? '' : (String(o.merchant_display_name || '').trim() || o.merchant_name || ''),
-      customer_name: o.customer_name || '',
-      phone: o.phone || '', phone2: o.phone2 || '', area_name: o.area_name || '', address: o.address || '',
-      cod_amount: C.num(o.cod_amount), pieces_count: Math.max(1, Number(o.pieces_count) || 1),
-      sender_order_ref: o.sender_order_ref || '', content_desc: o.content_desc || '',
-      is_exchange: !!o.is_exchange, allow_open: !!o.allow_open, notes: o.notes || ''
-    }));
+       اسم العرض التجاري للراسل يظهر «من:» ويُخفى تمامًا عند hide_sender_name.
+       بوليصة لكل قطعة: الباركود يحمل code-i ونقاط المسح تطبّع اللاحقة للأساسي. */
+    const labels = [];
+    for (const o of ordered) {
+      const pieces = Math.max(1, Number(o.pieces_count) || 1);
+      for (let i = 1; i <= pieces; i++) {
+        labels.push({
+          id: o.id, code: pieces > 1 ? o.code + '-' + i : o.code, base_code: o.code,
+          piece_index: i, piece_total: pieces,
+          from_name: o.hide_sender_name ? '' : (String(o.merchant_display_name || '').trim() || o.merchant_name || ''),
+          customer_name: o.customer_name || '',
+          phone: o.phone || '', phone2: o.phone2 || '', area_name: o.area_name || '', address: o.address || '',
+          sort_code: o.area_sort_code || '', governorate: o.area_governorate || '',
+          cod_amount: C.num(o.cod_amount), prepaid: !!o.prepaid, pieces_count: pieces,
+          sender_order_ref: o.sender_order_ref || '', content_desc: o.content_desc || '',
+          is_exchange: !!o.is_exchange, allow_open: !!o.allow_open, notes: o.notes || ''
+        });
+      }
+    }
     if (labels.length) {
-      const printedIds = labels.map(l => l.id);
+      const printedIds = [...new Set(labels.map(l => l.id))];
       await DB.run('UPDATE orders SET labels_printed_at=CURRENT_TIMESTAMP WHERE id IN (' + placeholders(printedIds.length) + ')', printedIds);
       await audit(user, 'order.labels_print', 'order', '', null, { count: labels.length, codes: labels.map(l => l.code) });
     }
     const companySettings = await settingsMap();
-    return send(res, 200, { ok: true, company_name: companySettings.company_name || 'شركة شحن', hotline: companySettings.hotline || '', license_no: companySettings.license_no || '', format: b.format === 'a4' ? 'a4' : 'thermal', labels });
+    return send(res, 200, { ok: true, company_name: companySettings.company_name || 'شركة شحن', hotline: companySettings.hotline || '', license_no: companySettings.license_no || '', format: b.format === 'a4' ? 'a4' : 'thermal', labels, skipped_review: reviewBlocked.map(o => o.code) });
   }
   if (p === '/api/orders' && req.method === 'POST') {
     if (!requireRole(res, user, ['office', 'manager'])) return;
@@ -2619,8 +2699,10 @@ async function api(req, res, url) {
     }
     const phoneCheck = validateEgyptianPhone(b.phone || '');
     if (!phoneCheck.ok) return err(res, 400, PHONE_ERROR);
-    /* مبلغ التحصيل يُكتب صراحة في نموذج الشحنة (0 = مدفوع مسبقًا)؛ لا تعويض صامت من سعر المنطقة. */
-    if (!hasManualPrice(b)) return err(res, 400, 'مبلغ التحصيل مطلوب صراحة؛ اكتبه بنفسك (0 يعني مدفوعًا مسبقًا).');
+    /* مبلغ التحصيل يُكتب صراحة أو تُعلَّم الشحنة «مدفوع مسبقًا»؛ لا تعويض من سعر المنطقة. */
+    const codParsed = parseCodInput(b);
+    if (codParsed.state === 'missing') return err(res, 400, 'مبلغ التحصيل مطلوب صراحة؛ اكتب المبلغ أو علّم «مدفوع مسبقًا».');
+    if (codParsed.state === 'invalid') return err(res, 400, codParsed.error);
     const phone2Check = b.phone2 ? validateEgyptianPhone(b.phone2) : { ok: true, phone: '' };
     if (!phone2Check.ok) return err(res, 400, 'رقم الهاتف الثاني غير صحيح.');
     const code = String(b.code || '').trim() || ('S' + Date.now().toString(36).toUpperCase());
@@ -2631,8 +2713,8 @@ async function api(req, res, url) {
     const frozen = C.freezeFromArea({ multiplier, extraBearer }, await resolvePricing(b.merchant_id || null, area));
     let photoName = '';
     try { photoName = await resolveOrderPhoto(user, b); } catch (e) { return err(res, 400, e.message); }
-    const id = await DB.insertId('INSERT INTO orders(code,merchant_id,customer_name,phone,address,area_id,cod_amount,multiplier,extra_bearer,frozen_courier_fee_base,frozen_company_profit_base,frozen_courier_fee,frozen_office_service,frozen_company_profit,is_exchange,allow_open,custody_status,custody_since,notes,order_photo_name,pieces_count,sender_order_ref,phone2,content_desc) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-      [code, b.merchant_id || null, b.customer_name || '', phoneCheck.phone, b.address || '', b.area_id || null, C.num(b.cod_amount), multiplier, extraBearer, frozen.frozen_courier_fee_base, frozen.frozen_company_profit_base, frozen.frozen_courier_fee, frozen.frozen_office_service, frozen.frozen_company_profit, b.is_exchange ? 1 : 0, b.allow_open ? 1 : 0, 'awaiting_pickup', custodySqlStamp(), String(b.notes || ''), photoName, Math.max(1, Math.floor(C.num(b.pieces_count)) || 1), String(b.sender_order_ref || '').trim(), phone2Check.phone, String(b.content_desc || '').trim()]);
+    const id = await DB.insertId('INSERT INTO orders(code,merchant_id,customer_name,phone,address,area_id,cod_amount,multiplier,extra_bearer,frozen_courier_fee_base,frozen_company_profit_base,frozen_courier_fee,frozen_office_service,frozen_company_profit,is_exchange,allow_open,custody_status,custody_since,notes,order_photo_name,pieces_count,sender_order_ref,phone2,content_desc,prepaid,needs_review) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+      [code, b.merchant_id || null, b.customer_name || '', phoneCheck.phone, b.address || '', b.area_id || null, codParsed.cod, multiplier, extraBearer, frozen.frozen_courier_fee_base, frozen.frozen_company_profit_base, frozen.frozen_courier_fee, frozen.frozen_office_service, frozen.frozen_company_profit, b.is_exchange ? 1 : 0, b.allow_open ? 1 : 0, 'awaiting_pickup', custodySqlStamp(), String(b.notes || ''), photoName, Math.max(1, Math.floor(C.num(b.pieces_count)) || 1), String(b.sender_order_ref || '').trim(), phone2Check.phone, String(b.content_desc || '').trim(), codParsed.prepaid, 0]);
     await audit(user, 'order.create', 'order', id, null, { code, order_photo: !!photoName });
     return send(res, 200, { ok: true, id, code });
   }
@@ -2720,6 +2802,23 @@ async function api(req, res, url) {
     return send(res, 200, { ok: true, id });
   }
 
+  /* حسم مراجعة مبلغ التحصيل: المكتب/المدير يكتب المبلغ أو يعلّم مدفوعًا مسبقًا
+     فتخرج الشحنة من المراجعة وتصبح قابلة للطباعة والإسناد. */
+  const reviewCodMatch = p.match(/^\/api\/orders\/(\d+)\/review-cod$/);
+  if (reviewCodMatch && req.method === 'POST') {
+    if (!requireRole(res, user, ['office', 'manager'])) return;
+    const oid = Number(reviewCodMatch[1]);
+    const raw = await DB.get('SELECT * FROM orders WHERE id=?', [oid]);
+    if (!raw) return err(res, 404, 'شحنة غير موجودة.');
+    if (!raw.needs_review) return err(res, 400, 'الشحنة ليست في حالة مراجعة مبلغ تحصيل.');
+    const b = await readBody(req);
+    const parsed = parseCodInput(b);
+    if (parsed.state === 'missing') return err(res, 400, 'اكتب مبلغ التحصيل أو علّم «مدفوع مسبقًا».');
+    if (parsed.state === 'invalid') return err(res, 400, parsed.error);
+    await DB.run('UPDATE orders SET cod_amount=?, prepaid=?, needs_review=0, version=version+1, updated_at=CURRENT_TIMESTAMP WHERE id=? AND needs_review=1', [parsed.cod, parsed.prepaid, oid]);
+    await audit(user, 'order.review_cod', 'order', oid, { cod_amount: raw.cod_amount, needs_review: 1 }, { cod_amount: parsed.cod, prepaid: parsed.prepaid });
+    return send(res, 200, { ok: true, order: await orderRow(await DB.get('SELECT * FROM orders WHERE id=?', [oid])) });
+  }
   const orderMatch = p.match(/^\/api\/orders\/(\d+)\/(status|warehouse|cod|partial|edit|incident|transfer-custody|return-to-sender)$/);
   if (orderMatch && req.method === 'POST') {
     const oid = Number(orderMatch[1]); const kind = orderMatch[2]; const b = await readBody(req);
@@ -2830,7 +2929,13 @@ async function api(req, res, url) {
     }
     if (kind === 'edit') {
       if (!requireRole(res, user, ['office', 'manager'])) return;
-      const codGuard = await codEditGuard(user, raw, b.cod_amount, b.reason || b.cod_reason);
+      let editCod = raw.cod_amount; let editPrepaid = raw.prepaid ? 1 : 0; let editClearsReview = false;
+      if (b.cod_amount !== undefined || b.prepaid !== undefined) {
+        const parsed = parseCodInput({ cod_amount: b.cod_amount !== undefined ? b.cod_amount : (truthyFlag(b.prepaid) ? '' : raw.cod_amount), prepaid: b.prepaid !== undefined ? b.prepaid : raw.prepaid });
+        if (parsed.state !== 'ok') return err(res, 400, parsed.error || 'مبلغ التحصيل مطلوب صراحة؛ اكتب المبلغ أو علّم «مدفوع مسبقًا».');
+        editCod = parsed.cod; editPrepaid = parsed.prepaid; editClearsReview = !!raw.needs_review;
+      }
+      const codGuard = await codEditGuard(user, raw, editCod, b.reason || b.cod_reason);
       if (codGuard) return err(res, codGuard.code, codGuard.error);
       let phone = raw.phone;
       if (b.phone !== undefined) {
@@ -2849,15 +2954,15 @@ async function api(req, res, url) {
         ? C.freezeFromArea({ multiplier: newMultiplier, extraBearer: newBearer }, await resolvePricing(newMerchantId, newAreaId ? await DB.get('SELECT * FROM areas WHERE id=?', [newAreaId]) : null))
         : { frozen_courier_fee_base: raw.frozen_courier_fee_base, frozen_company_profit_base: raw.frozen_company_profit_base, frozen_courier_fee: raw.frozen_courier_fee, frozen_office_service: raw.frozen_office_service, frozen_company_profit: raw.frozen_company_profit };
       const beforeEdit = { merchant_id: raw.merchant_id, customer_name: raw.customer_name, phone: raw.phone, address: raw.address, notes: raw.notes || '', area_id: raw.area_id, cod_amount: raw.cod_amount, multiplier: raw.multiplier, extra_bearer: raw.extra_bearer, version: raw.version };
-      await DB.run('UPDATE orders SET merchant_id=?, customer_name=?, phone=?, address=?, notes=?, area_id=?, cod_amount=?, actual_collected_amount=CASE WHEN status=? AND ?<>0 THEN ? ELSE actual_collected_amount END, multiplier=?, extra_bearer=?, frozen_courier_fee_base=?, frozen_company_profit_base=?, frozen_courier_fee=?, frozen_office_service=?, frozen_company_profit=?, is_exchange=?, allow_open=?, pieces_count=?, sender_order_ref=?, phone2=?, content_desc=?, version=version+1, updated_at=CURRENT_TIMESTAMP WHERE id=?',
+      await DB.run('UPDATE orders SET merchant_id=?, customer_name=?, phone=?, address=?, notes=?, area_id=?, cod_amount=?, prepaid=?, needs_review=CASE WHEN ? THEN 0 ELSE needs_review END, actual_collected_amount=CASE WHEN status=? AND ?<>0 THEN ? ELSE actual_collected_amount END, multiplier=?, extra_bearer=?, frozen_courier_fee_base=?, frozen_company_profit_base=?, frozen_courier_fee=?, frozen_office_service=?, frozen_company_profit=?, is_exchange=?, allow_open=?, pieces_count=?, sender_order_ref=?, phone2=?, content_desc=?, version=version+1, updated_at=CURRENT_TIMESTAMP WHERE id=?',
         [newMerchantId,
          b.customer_name !== undefined ? String(b.customer_name) : raw.customer_name,
          phone,
          b.address !== undefined ? String(b.address) : raw.address,
          b.notes !== undefined ? String(b.notes) : (raw.notes || ''),
          newAreaId,
-         b.cod_amount !== undefined ? C.num(b.cod_amount) : raw.cod_amount,
-         'delivered', b.cod_amount !== undefined ? 1 : 0, b.cod_amount !== undefined ? C.num(b.cod_amount) : raw.cod_amount,
+         editCod, editPrepaid, editClearsReview ? 1 : 0,
+         'delivered', b.cod_amount !== undefined ? 1 : 0, editCod,
          newMultiplier, newBearer,
          frozen.frozen_courier_fee_base, frozen.frozen_company_profit_base, frozen.frozen_courier_fee, frozen.frozen_office_service, frozen.frozen_company_profit,
          b.is_exchange !== undefined ? (b.is_exchange ? 1 : 0) : raw.is_exchange,
@@ -2871,15 +2976,18 @@ async function api(req, res, url) {
     }
     if (kind === 'cod') {
       if (!requireRole(res, user, ['office', 'manager'])) return;
-      const codGuard = await codEditGuard(user, raw, b.cod_amount, b.reason || b.cod_reason);
+      const parsed = parseCodInput({ cod_amount: b.cod_amount !== undefined ? b.cod_amount : (truthyFlag(b.prepaid) ? '' : raw.cod_amount), prepaid: b.prepaid !== undefined ? b.prepaid : raw.prepaid });
+      if (parsed.state !== 'ok') return err(res, 400, parsed.error || 'مبلغ التحصيل مطلوب صراحة؛ اكتب المبلغ أو علّم «مدفوع مسبقًا».');
+      const codGuard = await codEditGuard(user, raw, parsed.cod, b.reason || b.cod_reason);
       if (codGuard) return err(res, codGuard.code, codGuard.error);
       const before = o.cod_amount;
-      await DB.run('UPDATE orders SET cod_amount=?, actual_collected_amount=CASE WHEN status=? THEN ? ELSE actual_collected_amount END, version=version+1, updated_at=CURRENT_TIMESTAMP WHERE id=?', [C.num(b.cod_amount), 'delivered', C.num(b.cod_amount), oid]);
-      await audit(user, 'order.cod_edit', 'order', oid, { cod_amount: before }, { cod_amount: C.num(b.cod_amount) }, b.reason || '');
+      await DB.run('UPDATE orders SET cod_amount=?, prepaid=?, needs_review=CASE WHEN ? THEN 0 ELSE needs_review END, actual_collected_amount=CASE WHEN status=? THEN ? ELSE actual_collected_amount END, version=version+1, updated_at=CURRENT_TIMESTAMP WHERE id=?', [parsed.cod, parsed.prepaid, raw.needs_review ? 1 : 0, 'delivered', parsed.cod, oid]);
+      await audit(user, 'order.cod_edit', 'order', oid, { cod_amount: before, prepaid: raw.prepaid ? 1 : 0 }, { cod_amount: parsed.cod, prepaid: parsed.prepaid }, b.reason || '');
       return send(res, 200, { ok: true });
     }
     if (kind === 'partial') {
       if (!requireRole(res, user, ['office', 'manager', 'courier'])) return;
+      if (raw.needs_review) return err(res, 400, 'الشحنة محتاجة مراجعة مبلغ التحصيل قبل أي تسليم؛ اكتب المبلغ أو علّمها مدفوعًا مسبقًا من شاشة الشحنات.');
       const link = await activeTripLink(oid);
       if (user.role === 'courier' && (!link || link.courier_user_id !== user.id || link.status !== 'active')) return err(res, 403, 'الرحلة مجمدة أو ليست رحلتك.');
       const tmp = { ...o }; const r = C.applyPartial(tmp, b); if (!r.ok) return err(res, 400, r.error);
@@ -2898,6 +3006,7 @@ async function api(req, res, url) {
     if (!['delivered', 'postponed', 'returned', 'cancelled', 'evasion', 'withCourier'].includes(st)) return err(res, 400, 'حالة غير صالحة.');
     const reasonCheck = reasonFieldsOf({ ...b, status: st }, user);
     if (!reasonCheck.ok) return err(res, 400, reasonCheck.error);
+    if (raw.needs_review && st === 'delivered') return err(res, 400, 'الشحنة محتاجة مراجعة مبلغ التحصيل قبل التسليم؛ اكتب المبلغ أو علّمها مدفوعًا مسبقًا من شاشة الشحنات.');
     if (st === 'evasion') {
       if (!String(b.location_text || '').trim() && b.lat == null) return err(res, 400, 'موقع التهرب مطلوب.');
       let photoName = storage.safeName(b.photo_name || '') || '';
@@ -3004,12 +3113,8 @@ async function api(req, res, url) {
     const codes = parseCodeList(b.codes || '');
     const missingCodes = [];
     if (codes.length) {
-      const found = new Map();
-      for (let i = 0; i < codes.length; i += 400) {
-        const chunk = codes.slice(i, i + 400);
-        (await DB.all('SELECT id,code FROM orders WHERE code IN (' + placeholders(chunk.length) + ')', chunk)).forEach(r => found.set(String(r.code), r.id));
-      }
-      codes.forEach(c => { if (found.has(c)) ids.push(found.get(c)); else missingCodes.push(c); });
+      const found = await ordersByScannedCodes(codes);
+      codes.forEach(c => { if (found.has(c)) ids.push(found.get(c).id); else missingCodes.push(c); });
     }
     ids = [...new Set(ids)];
     if (!ids.length) return err(res, 400, 'اختر شحنة واحدة على الأقل أو الصق أكوادًا صحيحة.');
@@ -3225,9 +3330,15 @@ async function api(req, res, url) {
       const newMultiplier = b.multiplier != null ? (C.num(b.multiplier) || 1) : raw.multiplier;
       const newBearer = b.extra_bearer ? (b.extra_bearer === 'company' ? 'company' : 'sender') : raw.extra_bearer;
       const frozen = C.freezeFromArea({ multiplier: newMultiplier, extraBearer: newBearer }, { courier_fee_base: raw.frozen_courier_fee_base, company_profit_base: raw.frozen_company_profit_base });
-      await DB.run('UPDATE orders SET multiplier=?, extra_bearer=?, frozen_courier_fee=?, frozen_office_service=?, frozen_company_profit=?, cod_amount=?, actual_collected_amount=CASE WHEN status=? AND ?<>0 THEN ? ELSE actual_collected_amount END, version=version+1, updated_at=CURRENT_TIMESTAMP WHERE id=?',
+      let editCod = raw.cod_amount; let editPrepaid = raw.prepaid ? 1 : 0; const codTouched = b.cod_amount !== undefined || b.prepaid !== undefined;
+      if (codTouched) {
+        const parsed = parseCodInput({ cod_amount: b.cod_amount !== undefined ? b.cod_amount : (truthyFlag(b.prepaid) ? '' : raw.cod_amount), prepaid: b.prepaid !== undefined ? b.prepaid : raw.prepaid });
+        if (parsed.state !== 'ok') return err(res, 400, parsed.error || 'مبلغ التحصيل مطلوب صراحة؛ اكتب المبلغ أو علّم «مدفوع مسبقًا».');
+        editCod = parsed.cod; editPrepaid = parsed.prepaid;
+      }
+      await DB.run('UPDATE orders SET multiplier=?, extra_bearer=?, frozen_courier_fee=?, frozen_office_service=?, frozen_company_profit=?, cod_amount=?, prepaid=?, actual_collected_amount=CASE WHEN status=? AND ?<>0 THEN ? ELSE actual_collected_amount END, version=version+1, updated_at=CURRENT_TIMESTAMP WHERE id=?',
         [newMultiplier, newBearer, frozen.frozen_courier_fee, frozen.frozen_office_service, frozen.frozen_company_profit,
-         b.cod_amount != null ? C.num(b.cod_amount) : raw.cod_amount, 'delivered', b.cod_amount != null ? 1 : 0, b.cod_amount != null ? C.num(b.cod_amount) : raw.cod_amount, raw.id]);
+         editCod, editPrepaid, 'delivered', codTouched ? 1 : 0, editCod, raw.id]);
       const after = (await closingForSection(member.trip_courier_id)).courierRemitToOffice;
       const diff = C.round2(after - before);
       await DB.run('UPDATE trip_couriers SET edited_after_close=1, edit_count=edit_count+1, last_edited_by=?, last_edited_at=CURRENT_TIMESTAMP, last_edit_reason=?, treasury_diff_total=treasury_diff_total+?, version=version+1, updated_at=CURRENT_TIMESTAMP WHERE id=?', [user.name, b.reason, diff, member.trip_courier_id]);
@@ -3245,11 +3356,13 @@ async function api(req, res, url) {
     if (!merchant) return err(res, 404, 'راسل غير موجود.');
     const statementId = Number(url.searchParams.get('statement_id')) || 0;
     let opening = merchant.opening_balance;
+    let statementDocNo = '';
     let rowsRaw;
     if (statementId) {
       const st = await DB.get('SELECT * FROM merchant_statements WHERE id=? AND merchant_id=?', [statementId, mid]);
       if (!st) return err(res, 404, 'كشف غير موجود لهذا الراسل.');
       opening = st.opening_balance;
+      statementDocNo = st.doc_no || ('SET-' + String(statementId).padStart(6, '0'));
       rowsRaw = await orderRowsBatch(await DB.all('SELECT * FROM orders WHERE merchant_id=? AND statement_id=? ORDER BY id', [mid, statementId]));
     } else {
       rowsRaw = await orderRowsBatch(await DB.all("SELECT * FROM orders WHERE merchant_id=? AND ((settled_in_trip_id IS NOT NULL OR settled_in_trip_courier_id IS NOT NULL) OR delivery_channel='office' OR (incident_scope='warehouse' AND incident_type<>'') OR COALESCE(return_snapshot,'')<>'') AND statement_id IS NULL AND (status IN ('delivered','partial','evasion','returned','cancelled','lost','damaged') OR (incident_scope='warehouse' AND incident_type<>'')) ORDER BY id", [mid]));
@@ -3278,20 +3391,21 @@ async function api(req, res, url) {
     const det = "'تفاصيل الشحنات'";
     const summaryRows = [
       ['كشف حساب راسل', merchant.name],
+      ['رقم المستند', statementId ? statementDocNo : 'مسودة — لم تُسوَّ بعد'],
       ['تاريخ الإصدار', new Date().toISOString().slice(0, 10)],
       ['عدد الشحنات', n],
       ['إجمالي المحصل', collectedTotal],
       ['إجمالي خدمة مكتب', n ? { formula: 'SUM(' + det + '!E2:E' + lastRow + ')', value: officeTotal } : 0],
       ['صافي الشحنات', n ? { formula: 'SUM(' + det + '!F2:F' + lastRow + ')', value: netTotal } : 0],
       ['رصيد مرحل من فترة سابقة', opening],
-      ['صافي المستحق للراسل', { formula: 'B6+B7', value: closing }]
+      ['صافي المستحق للراسل', { formula: 'B7+B8', value: closing }]
     ];
     if (statementId) {
       const stRow = await DB.get('SELECT payout_to_sender FROM merchant_statements WHERE id=?', [statementId]);
       const paid = C.round2(Number(stRow && stRow.payout_to_sender) || 0);
       if (paid > 0) {
         summaryRows.push(['مصروف للراسل', paid]);
-        summaryRows.push(['المتبقي بعد الصرف', { formula: 'B8-B9', value: C.round2(closing - paid) }]);
+        summaryRows.push(['المتبقي بعد الصرف', { formula: 'B9-B10', value: C.round2(closing - paid) }]);
       }
     }
     const buf = buildXlsx([
@@ -3313,9 +3427,10 @@ async function api(req, res, url) {
     // الكشف يسوّي الحالات المالية المنتهية فقط؛ المؤجلة تبقى قابلة لإعادة الإرسال ولا تُختم SETTLED.
     // التسليم المكتبي يدخل الكشف كتحصيل مكتبي دون رحلة مندوب.
     const rowsRaw = await orderRowsBatch(await DB.all("SELECT * FROM orders WHERE merchant_id=? AND ((settled_in_trip_id IS NOT NULL OR settled_in_trip_courier_id IS NOT NULL) OR delivery_channel='office' OR (incident_scope='warehouse' AND incident_type<>'') OR COALESCE(return_snapshot,'')<>'') AND statement_id IS NULL AND (status IN ('delivered','partial','evasion','returned','cancelled','lost','damaged') OR (incident_scope='warehouse' AND incident_type<>'')) ORDER BY id", [mid]));
-    const rows = rowsRaw.map(o => ({ code: o.code, status: o.status, display_status: statementDisplayStatus(o), delivery_channel: o.delivery_channel || 'courier', created_at: o.created_at, cod_amount: o.money.cod_amount, actual_collected_amount: o.money.actual_collected_amount, office_service_fee: o.money.office_charged, multiplier: o.money.multiplier, merchant_net: o.money.merchant_net, status_reason_code: o.status_reason_code || '', status_reason_label: o.status_reason_label || '', status_reason_note: o.status_reason_note || '', notes: orderNotesText(o), incident_type: o.incident_type || '', incident_bearer: o.incident_bearer || '', incident_scope: o.incident_scope || '', compensation: o.money.compensation || 0 }));
-    const periodNet = C.round2(rows.reduce((s, r) => s + r.merchant_net, 0));
-    const closing = C.round2(merchant.opening_balance + periodNet);
+    const mapStatementRows = list => list.map(o => ({ code: o.code, status: o.status, display_status: statementDisplayStatus(o), delivery_channel: o.delivery_channel || 'courier', created_at: o.created_at, cod_amount: o.money.cod_amount, actual_collected_amount: o.money.actual_collected_amount, office_service_fee: o.money.office_charged, multiplier: o.money.multiplier, merchant_net: o.money.merchant_net, status_reason_code: o.status_reason_code || '', status_reason_label: o.status_reason_label || '', status_reason_note: o.status_reason_note || '', notes: orderNotesText(o), incident_type: o.incident_type || '', incident_bearer: o.incident_bearer || '', incident_scope: o.incident_scope || '', compensation: o.money.compensation || 0 }));
+    let rows = mapStatementRows(rowsRaw);
+    let periodNet = C.round2(rows.reduce((s, r) => s + r.merchant_net, 0));
+    let closing = C.round2(merchant.opening_balance + periodNet);
     if (stmtMatch[2] === 'statement') {
       const payouts = await DB.all('SELECT * FROM merchant_payouts WHERE merchant_id=? ORDER BY id DESC LIMIT 20', [mid]);
       const returnsReady = await DB.get("SELECT COUNT(*) c FROM orders WHERE merchant_id=? AND custody_status IN ('warehouse_return_final','warehouse_return') AND status<>'postponed'", [mid]);
@@ -3330,26 +3445,46 @@ async function api(req, res, url) {
     if (!rowsRaw.length) {
       // لا شحنات جديدة: تكرار إغلاق سابق يعيد آخر كشف دون إنشاء كشف فارغ مكرر.
       const last = await DB.get('SELECT * FROM merchant_statements WHERE merchant_id=? ORDER BY id DESC LIMIT 1', [mid]);
-      if (last) return send(res, 200, { ok: true, duplicate: true, statement_id: last.id, closing_balance: last.closing_balance, next_opening_balance: last.next_opening_balance, collection_from_sender: last.collection_from_sender, payout_to_sender: last.payout_to_sender || 0, rows: [] });
+      if (last) return send(res, 200, { ok: true, duplicate: true, statement_id: last.id, doc_no: last.doc_no || ('SET-' + String(last.id).padStart(6, '0')), closing_balance: last.closing_balance, next_opening_balance: last.next_opening_balance, collection_from_sender: last.collection_from_sender, payout_to_sender: last.payout_to_sender || 0, rows: [] });
       return err(res, 400, 'لا توجد شحنات مُسوّاة بانتظار إنشاء كشف لهذا الراسل.');
     }
     let nextOpening = closing, collection = 0, payout = 0;
     if (closing < 0 && b.negative_action === 'collect') { collection = C.round2(-closing); nextOpening = 0; }
     /* صرف الرصيد الموجب حركة مسجلة تخصم من رصيد الراسل، لا ترحيل صامت. */
     if (closing > 0 && b.positive_action === 'payout') { payout = closing; nextOpening = 0; }
-    let sid, payoutId = null;
-    await DB.transaction(async () => {
-      sid = await DB.insertId('INSERT INTO merchant_statements(merchant_id,opening_balance,period_net,closing_balance,next_opening_balance,collection_from_sender,payout_to_sender,closed_by) VALUES(?,?,?,?,?,?,?,?)', [mid, merchant.opening_balance, periodNet, closing, nextOpening, collection, payout, user.name]);
-      let settledCount = 0;
-      for (const o of rowsRaw) {
-        const upd = await DB.run('UPDATE orders SET settled=1, statement_id=?, version=version+1 WHERE id=? AND statement_id IS NULL', [sid, o.id]);
-        settledCount += upd.changes;
+    let sid, payoutId = null, docNo = '';
+    try {
+      await DB.transaction(async () => {
+        const fresh = await DB.get(DB.isPg ? 'SELECT * FROM merchants WHERE id=? FOR UPDATE' : 'SELECT * FROM merchants WHERE id=?', [mid]);
+        const txRowsRaw = await orderRowsBatch(await DB.all("SELECT * FROM orders WHERE merchant_id=? AND ((settled_in_trip_id IS NOT NULL OR settled_in_trip_courier_id IS NOT NULL) OR delivery_channel='office' OR (incident_scope='warehouse' AND incident_type<>'') OR COALESCE(return_snapshot,'')<>'') AND statement_id IS NULL AND (status IN ('delivered','partial','evasion','returned','cancelled','lost','damaged') OR (incident_scope='warehouse' AND incident_type<>'')) ORDER BY id", [mid]));
+        if (!txRowsRaw.length) throw new Error('CLOSE_NOTHING');
+        rows = mapStatementRows(txRowsRaw);
+        periodNet = C.round2(rows.reduce((s, r) => s + r.merchant_net, 0));
+        closing = C.round2(fresh.opening_balance + periodNet);
+        nextOpening = closing; collection = 0; payout = 0;
+        if (closing < 0 && b.negative_action === 'collect') { collection = C.round2(-closing); nextOpening = 0; }
+        if (closing > 0 && b.positive_action === 'payout') { payout = closing; nextOpening = 0; }
+        sid = await DB.insertId('INSERT INTO merchant_statements(merchant_id,opening_balance,period_net,closing_balance,next_opening_balance,collection_from_sender,payout_to_sender,closed_by) VALUES(?,?,?,?,?,?,?,?)', [mid, fresh.opening_balance, periodNet, closing, nextOpening, collection, payout, user.name]);
+        docNo = 'SET-' + String(sid).padStart(6, '0');
+        await DB.run('UPDATE merchant_statements SET doc_no=? WHERE id=?', [docNo, sid]);
+        let settledCount = 0;
+        for (const o of txRowsRaw) {
+          const upd = await DB.run('UPDATE orders SET settled=1, statement_id=?, version=version+1 WHERE id=? AND statement_id IS NULL', [sid, o.id]);
+          settledCount += upd.changes;
+        }
+        if (settledCount !== txRowsRaw.length) throw new Error('كشف متزامن سوّى بعض الشحنات؛ أُجهض الإنشاء المكرر.');
+        if (payout > 0) payoutId = await DB.insertId('INSERT INTO merchant_payouts(merchant_id,amount,statement_id,method,note,created_by) VALUES(?,?,?,?,?,?)', [mid, payout, sid, String(b.payout_method || 'cash'), String(b.payout_note || 'صرف صافي كشف'), user.name]);
+        await DB.run('UPDATE merchants SET opening_balance=? WHERE id=?', [nextOpening, mid]);
+      });
+    } catch (e) {
+      if (e.message === 'CLOSE_NOTHING' || String(e.message || '').includes('كشف متزامن')) {
+        const last = await DB.get('SELECT * FROM merchant_statements WHERE merchant_id=? ORDER BY id DESC LIMIT 1', [mid]);
+        if (last) return send(res, 200, { ok: true, duplicate: true, statement_id: last.id, doc_no: last.doc_no || ('SET-' + String(last.id).padStart(6, '0')), closing_balance: last.closing_balance, next_opening_balance: last.next_opening_balance, collection_from_sender: last.collection_from_sender, payout_to_sender: last.payout_to_sender || 0, rows: [] });
+        if (e.message === 'CLOSE_NOTHING') return err(res, 400, 'لا توجد شحنات مُسوّاة بانتظار إنشاء كشف لهذا الراسل.');
       }
-      if (settledCount !== rowsRaw.length) throw new Error('كشف متزامن سوّى بعض الشحنات؛ أُجهض الإنشاء المكرر.');
-      if (payout > 0) payoutId = await DB.insertId('INSERT INTO merchant_payouts(merchant_id,amount,statement_id,method,note,created_by) VALUES(?,?,?,?,?,?)', [mid, payout, sid, String(b.payout_method || 'cash'), String(b.payout_note || 'صرف صافي كشف'), user.name]);
-      await DB.run('UPDATE merchants SET opening_balance=? WHERE id=?', [nextOpening, mid]);
-    });
-    const response = { ok: true, statement_id: sid, closing_balance: closing, next_opening_balance: nextOpening, collection_from_sender: collection, payout_to_sender: payout, payout_id: payoutId, rows };
+      throw e;
+    }
+    const response = { ok: true, statement_id: sid, doc_no: docNo, closing_balance: closing, next_opening_balance: nextOpening, collection_from_sender: collection, payout_to_sender: payout, payout_id: payoutId, rows };
     await storeIdempotent(scope, idemKey, user, hash, response);
     await audit(user, 'merchant.close_statement', 'merchant', mid, null, { statement_id: sid, closing });
     return send(res, 200, response);
@@ -3401,29 +3536,39 @@ async function api(req, res, url) {
     const idemKey = idempotencyKeyOf(req, b);
     const hash = requestHash({ method, reference });
     if (await replayIdempotent(res, scope, idemKey, hash)) return;
-    const rowsRaw = await orderRowsBatch(await DB.all("SELECT * FROM orders WHERE merchant_id=? AND ((settled_in_trip_id IS NOT NULL OR settled_in_trip_courier_id IS NOT NULL) OR delivery_channel='office' OR (incident_scope='warehouse' AND incident_type<>'') OR COALESCE(return_snapshot,'')<>'') AND statement_id IS NULL AND (status IN ('delivered','partial','evasion','returned','cancelled','lost','damaged') OR (incident_scope='warehouse' AND incident_type<>'')) ORDER BY id", [mid]));
-    const periodNet = C.round2(rowsRaw.reduce((s, o) => s + o.money.merchant_net, 0));
-    const closing = C.round2(merchant.opening_balance + periodNet);
-    const action = closing > 0 ? 'payout' : closing < 0 ? 'collect' : 'carry';
-    if (action === 'carry' && !rowsRaw.length) return err(res, 400, 'الرصيد صفر ولا توجد شحنات للتسوية.');
-    let sid = null, payoutId = null, collection = 0, payout = 0;
-    await DB.transaction(async () => {
-      const fresh = await DB.get('SELECT opening_balance FROM merchants WHERE id=?', [mid]);
-      if (C.round2(fresh.opening_balance) !== C.round2(merchant.opening_balance)) throw new Error('تغيّر رصيد الراسل أثناء التسوية؛ أعد المحاولة.');
-      if (action === 'payout') payout = closing;
-      if (action === 'collect') collection = C.round2(-closing);
-      sid = await DB.insertId('INSERT INTO merchant_statements(merchant_id,opening_balance,period_net,closing_balance,next_opening_balance,collection_from_sender,payout_to_sender,payment_method,payment_reference,closed_by) VALUES(?,?,?,?,?,?,?,?,?,?)',
-        [mid, merchant.opening_balance, periodNet, closing, 0, collection, payout, method, reference, user.name]);
-      let settledCount = 0;
-      for (const o of rowsRaw) {
-        const upd = await DB.run('UPDATE orders SET settled=1, statement_id=?, version=version+1 WHERE id=? AND statement_id IS NULL', [sid, o.id]);
-        settledCount += upd.changes;
-      }
-      if (settledCount !== rowsRaw.length) throw new Error('تسوية متزامنة سوّت بعض الشحنات؛ أُجهضت التسوية المكررة.');
-      if (payout > 0) payoutId = await DB.insertId('INSERT INTO merchant_payouts(merchant_id,amount,statement_id,method,reference,note,created_by) VALUES(?,?,?,?,?,?,?)', [mid, payout, sid, method, reference, 'تسوية كشف راسل', user.name]);
-      await DB.run('UPDATE merchants SET opening_balance=0 WHERE id=?', [mid]);
-    });
-    const response = { ok: true, action, amount: action === 'payout' ? payout : collection, statement_id: sid, payout_id: payoutId, closing_balance: closing, next_opening_balance: 0, collection_from_sender: collection, payout_to_sender: payout, payment_method: method, payment_reference: reference };
+    /* حماية تزامن: قفل صف الراسل واختيار الشحنات داخل المعاملة نفسها،
+       فتسويتان متزامنتان تنتجان تسوية واحدة والثانية ترجع مكررة. */
+    let sid = null, payoutId = null, collection = 0, payout = 0, closing = 0, action = 'carry', periodNet = 0, docNo = '';
+    try {
+      await DB.transaction(async () => {
+        const fresh = await DB.get(DB.isPg ? 'SELECT * FROM merchants WHERE id=? FOR UPDATE' : 'SELECT * FROM merchants WHERE id=?', [mid]);
+        const rowsRaw = await orderRowsBatch(await DB.all("SELECT * FROM orders WHERE merchant_id=? AND ((settled_in_trip_id IS NOT NULL OR settled_in_trip_courier_id IS NOT NULL) OR delivery_channel='office' OR (incident_scope='warehouse' AND incident_type<>'') OR COALESCE(return_snapshot,'')<>'') AND statement_id IS NULL AND (status IN ('delivered','partial','evasion','returned','cancelled','lost','damaged') OR (incident_scope='warehouse' AND incident_type<>'')) ORDER BY id", [mid]));
+        periodNet = C.round2(rowsRaw.reduce((s, o) => s + o.money.merchant_net, 0));
+        closing = C.round2(fresh.opening_balance + periodNet);
+        action = closing > 0 ? 'payout' : closing < 0 ? 'collect' : 'carry';
+        if (action === 'carry' && !rowsRaw.length) throw new Error('SETTLE_NOTHING');
+        if (action === 'payout') payout = closing;
+        if (action === 'collect') collection = C.round2(-closing);
+        sid = await DB.insertId('INSERT INTO merchant_statements(merchant_id,opening_balance,period_net,closing_balance,next_opening_balance,collection_from_sender,payout_to_sender,payment_method,payment_reference,closed_by) VALUES(?,?,?,?,?,?,?,?,?,?)',
+          [mid, fresh.opening_balance, periodNet, closing, 0, collection, payout, method, reference, user.name]);
+        docNo = 'SET-' + String(sid).padStart(6, '0');
+        await DB.run('UPDATE merchant_statements SET doc_no=? WHERE id=?', [docNo, sid]);
+        let settledCount = 0;
+        for (const o of rowsRaw) {
+          const upd = await DB.run('UPDATE orders SET settled=1, statement_id=?, version=version+1 WHERE id=? AND statement_id IS NULL', [sid, o.id]);
+          settledCount += upd.changes;
+        }
+        if (settledCount !== rowsRaw.length) throw new Error('تسوية متزامنة سوّت بعض الشحنات؛ أُجهضت التسوية المكررة.');
+        if (payout > 0) payoutId = await DB.insertId('INSERT INTO merchant_payouts(merchant_id,amount,statement_id,method,reference,note,created_by) VALUES(?,?,?,?,?,?,?)', [mid, payout, sid, method, reference, 'تسوية كشف راسل', user.name]);
+        await DB.run('UPDATE merchants SET opening_balance=0 WHERE id=?', [mid]);
+      });
+    } catch (e) {
+      if (e.message === 'SETTLE_NOTHING') return err(res, 400, 'الرصيد صفر ولا توجد شحنات للتسوية.');
+      const last = await DB.get('SELECT * FROM merchant_statements WHERE merchant_id=? ORDER BY id DESC LIMIT 1', [mid]);
+      if (last) return send(res, 200, { ok: true, duplicate: true, statement_id: last.id, doc_no: last.doc_no || ('SET-' + String(last.id).padStart(6, '0')), closing_balance: last.closing_balance, next_opening_balance: last.next_opening_balance, collection_from_sender: last.collection_from_sender, payout_to_sender: last.payout_to_sender || 0 });
+      throw e;
+    }
+    const response = { ok: true, action, amount: action === 'payout' ? payout : collection, statement_id: sid, doc_no: docNo, payout_id: payoutId, closing_balance: closing, next_opening_balance: 0, collection_from_sender: collection, payout_to_sender: payout, payment_method: method, payment_reference: reference };
     await storeIdempotent(scope, idemKey, user, hash, response);
     await audit(user, 'merchant.settle', 'merchant', mid, { opening_balance: merchant.opening_balance }, { action, closing, method, reference, statement_id: sid });
     return send(res, 200, response);

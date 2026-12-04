@@ -1,6 +1,6 @@
 'use strict';
-const CACHE = 'shipping-shell-v13';
-const SHELL = ['/', '/index.html', '/assets/styles.css?v=14', '/assets/calc.js?v=14', '/assets/app.js?v=14'];
+const CACHE = 'shipping-shell-v14';
+const SHELL = ['/', '/index.html', '/assets/styles.css?v=15', '/assets/calc.js?v=15', '/assets/app.js?v=15'];
 self.addEventListener('install', event => {
   event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(SHELL)).then(() => self.skipWaiting()));
 });
