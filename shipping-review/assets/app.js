@@ -859,7 +859,7 @@ function renderDashboard() {
   const actions = [
     { step: 1, label: 'شحنة جديدة أو استيراد شيت', note: 'إدخال الشحنات من الرواسل', fn: () => navigate('entry', { focus: '#orderForm [name=customer_name]' }) },
     { step: 2, label: 'استلام بالمخزن', note: d.warehousePendingCount + ' طرد بانتظار الاستلام', fn: () => navigate('warehouse', { focus: '#scanCode' }) },
-    { step: 3, label: 'إسناد لرحلة اليوم', note: 'بالاسكان من قسم المناديب', fn: () => navigate('couriers', { focus: '#scanAssignCode' }) },
+    { step: 3, label: 'إسناد للمناديب', note: 'بالاسكان من قسم المناديب', fn: () => navigate('couriers', { focus: '#scanAssignCode' }) },
     { step: 4, label: 'تقفيلة المناديب', note: d.awaitingCount + ' مندوب بانتظار المراجعة', fn: goAwaitingTrip },
     { step: 5, label: 'كشف حساب الراسل', note: 'عرض الكشف وتسويته بزر واحد', fn: () => navigate('senders', { focus: '#statementSender' }) }
   ];
@@ -867,7 +867,7 @@ function renderDashboard() {
   $$('[data-quick]').forEach(b => b.onclick = () => actions[Number(b.dataset.quick)].fn());
   const attention = [];
   d.awaitingTrips.slice(0, 4).forEach(t => attention.push('<div class="attention-row"><span>مندوب بانتظار التقفيلة: ' + esc(courierName(t.courier_user_id)) + '<br><small>منذ ' + esc(fmtDate(t.close_requested_at || t.created_at)) + '</small></span><button type="button" data-att-trip="' + t.id + '">مراجعة</button></div>'));
-  if (d.needsReviewCount) attention.push('<div class="attention-row"><span>شحنات محتاجة مراجعة مبلغ: ' + numHtml(d.needsReviewCount) + '<br><small>لا تُطبع ولا تُسند حتى يُكتب مبلغ التحصيل أو تُعلَّم مدفوعة مسبقًا.</small></span><button type="button" data-att-review="1">مراجعة</button></div>');
+  attention.push('<div class="attention-row"><span>شحنات محتاجة مراجعة مبلغ: ' + numHtml(d.needsReviewCount || 0) + '<br><small>لا تُطبع ولا تُسند حتى يُكتب مبلغ التحصيل أو تُعلَّم مدفوعة مسبقًا.</small></span><button type="button" data-att-review="1">مراجعة</button></div>');
   if (d.pendingCount) attention.push('<div class="attention-row"><span>طلبات تهرب بانتظار القرار: ' + numHtml(d.pendingCount) + '<br><small>التقفيلة النهائية متوقفة حتى تُحسم.</small></span><button type="button" data-att-ev="1">قرار</button></div>');
   if (d.warehousePendingCount) attention.push('<div class="attention-row"><span>طرود بانتظار استلام المخزن: ' + numHtml(d.warehousePendingCount) + '<br><small>التقفيلة لا تكتمل قبل تسجيل الطرود المطلوبة.</small></span><button type="button" data-att-wh="1">استلام</button></div>');
   d.shortages.slice(0, 3).forEach(s => attention.push('<div class="attention-row"><span>نقص استلام من ' + esc(s.merchant_name) + ': متوقع ' + numHtml(s.expected_count) + ' واستُلم ' + numHtml(s.received_count) + '<br><small>قارن مع الشيت قبل بدء التوزيع.</small></span><button type="button" data-att-wh="1">فرز</button></div>'));
@@ -2614,7 +2614,7 @@ async function runImportFlow() {
           await withButtonLock(recvBtn, async () => {
             const rr = await ApiClient.post('/api/warehouse/receive-bulk', { mode: 'intake', codes: allCodes });
             toast('استُلمت ' + rr.received + ' شحنة بالمخزن وأصبحت جاهزة للإسناد.' + (rr.errors ? ' أخطاء: ' + rr.errors : ''));
-            importNext.innerHTML = '<div class="next-step"><span class="next-code">الدفعة بالمخزن الآن</span><button type="button" class="primary" data-import-assign>إسناد لرحلة اليوم</button></div>';
+            importNext.innerHTML = '<div class="next-step"><span class="next-code">الدفعة بالمخزن الآن</span><button type="button" class="primary" data-import-assign>إسناد للمناديب</button></div>';
             const assignBtn = importNext.querySelector('[data-import-assign]');
             if (assignBtn) assignBtn.onclick = async () => {
               const found = await ApiClient.get('/api/orders?custody_status=warehouse_ready&limit=200');
@@ -2747,14 +2747,14 @@ function labelHtml(companyName, l, meta) {
   /* مبلغ التحصيل على القطعة الأولى فقط؛ باقي القطع تابعة حتى لا يُحصَّل المبلغ مرتين. */
   const dependentPiece = l.piece_total && l.piece_total > 1 && l.piece_index > 1;
   const codLine = dependentPiece
-    ? '<div class="waybill-cod">تابعة للشحنة ' + esc(l.base_code || '') + ' — التحصيل على القطعة 1/' + numHtml(l.piece_total) + '</div>'
+    ? '<div class="waybill-cod">تابعة للشحنة <bdi>' + esc(l.base_code || '') + '</bdi> — التحصيل على القطعة 1 من ' + numHtml(l.piece_total) + '</div>'
     : (!l.prepaid && numVal(l.cod_amount) > 0)
-      ? '<div class="waybill-cod">مبلغ التحصيل (نيابة عن الراسل): ' + moneyHtml(l.cod_amount) + '</div>'
+      ? '<div class="waybill-cod"><span class="waybill-cod-label">مبلغ التحصيل (نيابة عن الراسل)</span><span class="waybill-cod-amount">' + moneyHtml(l.cod_amount) + '</span></div>'
       : '<div class="waybill-cod">مدفوع مسبقًا — لا يُحصَّل</div>';
   const openBlock = '<div class="waybill-open">' + (l.allow_open ? 'مسموح بالفتح' : 'غير مسموح بالفتح') + '</div>';
   const row = (label, value) => '<div class="waybill-row"><span>' + label + '</span><strong>' + value + '</strong></div>';
-  const sortBlock = (l.sort_code || l.area_name) ? '<div class="waybill-sort">' + esc(l.sort_code || '') + (l.sort_code && l.area_name ? ' — ' : '') + esc(l.area_name || '') + '</div>' : '';
-  const pieceLine = (l.piece_total && l.piece_total > 1) ? '<div class="waybill-piece">قطعة ' + numHtml(l.piece_index) + '/' + numHtml(l.piece_total) + '</div>' : '';
+  const sortBlock = (l.sort_code || l.area_name) ? '<div class="waybill-sort">' + (l.sort_code ? '<bdi>' + esc(l.sort_code) + '</bdi>' : '') + (l.sort_code && l.area_name ? ' — ' : '') + esc(l.area_name || '') + '</div>' : '';
+  const pieceLine = (l.piece_total && l.piece_total > 1) ? '<div class="waybill-piece">قطعة ' + numHtml(l.piece_index) + ' من ' + numHtml(l.piece_total) + '</div>' : '';
   return '<div class="waybill">' +
     '<div class="waybill-head"><strong>' + esc(companyName) + '</strong><span>بوليصة شحن</span><span>' + esc(fmtDate(new Date())) + '</span></div>' +
     ((meta.hotline || meta.license_no) ? '<div class="waybill-company-meta">' + (meta.hotline ? 'الخط الساخن: ' + esc(meta.hotline) : '') + (meta.hotline && meta.license_no ? ' — ' : '') + (meta.license_no ? 'ترخيص الهيئة القومية للبريد: ' + esc(meta.license_no) : '') + '</div>' : '') +
@@ -2766,7 +2766,7 @@ function labelHtml(companyName, l, meta) {
     row('الهاتف', '<span dir="ltr">' + esc(l.phone) + '</span>') +
     (l.phone2 ? row('هاتف ثانٍ', '<span dir="ltr">' + esc(l.phone2) + '</span>') : '') +
     row('المنطقة والعنوان', (l.governorate ? esc(l.governorate) + ' — ' : '') + esc(l.area_name) + (l.address ? ' — ' + esc(l.address) : '')) +
-    (l.sender_order_ref ? row('رقم الأوردر', esc(l.sender_order_ref)) : '') +
+    (l.sender_order_ref ? row('رقم الأوردر', '<bdi>' + esc(l.sender_order_ref) + '</bdi>') : '') +
     (l.content_desc ? row('المحتوى', esc(l.content_desc)) : '') +
     '<div class="waybill-cod-wrap">' + codLine + openBlock + '</div>' +
     (badges ? '<div class="waybill-badges">' + badges + '</div>' : '') +

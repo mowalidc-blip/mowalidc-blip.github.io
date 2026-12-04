@@ -1146,7 +1146,17 @@ async function clearPieceScans(orderId, stages) {
   await DB.run('DELETE FROM piece_scans WHERE order_id=? AND stage IN (' + placeholders(stages.length) + ')', [orderId, ...stages]);
 }
 function pieceProgressMessage(progress) {
-  return 'اتستلم ' + progress.count + '/' + progress.total + ' — ناقص قطعة؛ الشحنة لم تكتمل بعد.';
+  return 'اتستلم ' + progress.count + ' من ' + progress.total + ' — ناقص قطعة؛ الشحنة لم تكتمل بعد.';
+}
+async function pieceScanIndexes(orderId, stage) {
+  const rows = await DB.all('SELECT piece_index FROM piece_scans WHERE order_id=? AND stage=? ORDER BY piece_index', [orderId, stage]);
+  return rows.map(r => Number(r.piece_index));
+}
+function missingPieceIndexes(order, scanned) {
+  const have = new Set(scanned || []);
+  const missing = [];
+  for (let i = 1; i <= piecesTotalOf(order); i++) if (!have.has(i)) missing.push(i);
+  return missing;
 }
 /* سبب رفض إسناد شحنة واحدة؛ null يعني قابلة للإسناد.
    الإسناد من المخزن فقط: جاهزة للتوزيع أو مؤجلة بالمخزن لإعادة التوزيع. */
@@ -1204,7 +1214,7 @@ async function assignOrdersBatch(tid, orderIds, courierUserId) {
     const o = byId.get(oid);
     let reason = assignRejection(o, active.has(oid));
     if (!reason && o && piecesTotalOf(o) > 1 && (pieceReceived.get(oid) || 0) < piecesTotalOf(o)) {
-      reason = 'قطع الشحنة ناقصة الاستلام بالمخزن (' + (pieceReceived.get(oid) || 0) + '/' + piecesTotalOf(o) + ')؛ امسح كل قطعة أولًا.';
+      reason = 'قطع الشحنة ناقصة الاستلام بالمخزن (اتستلم ' + (pieceReceived.get(oid) || 0) + ' من ' + piecesTotalOf(o) + ')؛ امسح كل قطعة أولًا.';
     }
     if (reason) rejected.push({ id: oid, code: o ? o.code : '', reason });
     else toAssign.push(oid);
@@ -2199,7 +2209,7 @@ async function api(req, res, url) {
     /* عدّ القطع: الشحنة لا تُسند ولا تصبح بعهدة المندوب إلا بعد مسح كل قطعها. */
     const progress = await recordPieceScans(order, 'assign', [pieceIndex], user.id);
     if (!progress.complete) {
-      return send(res, 200, { ok: true, partial: true, code, base_code: order.code, piece_index: pieceIndex, scanned: progress.count, total: progress.total, message: 'اتمسح ' + progress.count + '/' + progress.total + ' — ناقص قطعة؛ لم تُسند الشحنة بعد.' });
+      return send(res, 200, { ok: true, partial: true, code, base_code: order.code, piece_index: pieceIndex, scanned: progress.count, total: progress.total, message: 'اتمسح ' + progress.count + ' من ' + progress.total + ' — ناقص قطعة؛ لم تُسند الشحنة بعد.' });
     }
     const today = cairoDayBounds().date;
     let trip = await DB.get("SELECT * FROM trips WHERE trip_date=? AND status='active' ORDER BY id DESC LIMIT 1", [today]);
@@ -2517,13 +2527,38 @@ async function api(req, res, url) {
     if (!merchant) return err(res, 404, 'راسل غير موجود.');
     const codes = parseCodeList(b.codes || '');
     const ids = Array.isArray(b.order_ids) ? b.order_ids.map(Number).filter(n => Number.isFinite(n) && n > 0) : [];
-    /* إذن التسليم للمرتجعات النهائية فقط؛ المؤجلة لإعادة التوزيع لا تدخله أبدًا. */
+    /* إذن التسليم للمرتجعات النهائية فقط؛ المؤجلة لإعادة التوزيع لا تدخله أبدًا.
+       عدّ القطع بمرحلة handover: الناقصة القطع لا تدخل الإذن وتظهر سببًا واضحًا. */
+    const scannedByCode = codes.length ? await ordersByScannedCodes(codes) : new Map();
+    const handoverPiecesByOrder = new Map();
+    for (const code of codes) {
+      const o = scannedByCode.get(code);
+      if (!o) continue;
+      const idx = scannedPieceIndex(code, o);
+      if (idx != null) { if (!handoverPiecesByOrder.has(o.id)) handoverPiecesByOrder.set(o.id, []); handoverPiecesByOrder.get(o.id).push(idx); }
+    }
     const where = ["merchant_id=?", "custody_status IN ('warehouse_return_final','warehouse_return')", "status<>'postponed'"];
     const params = [merchantId];
-    if (codes.length) { where.push('code IN (' + placeholders(codes.length) + ')'); params.push(...codes); }
-    if (ids.length) { where.push('id IN (' + placeholders(ids.length) + ')'); params.push(...ids); }
-    const rows = await DB.all('SELECT * FROM orders WHERE ' + where.join(' AND ') + ' ORDER BY id', params);
-    if (!rows.length) return err(res, 400, 'لا توجد مرتجعات بالمخزن لهذا الراسل لتسليمها.');
+    const candidateIds = [...new Set([...ids, ...[...scannedByCode.values()].map(r => r.id)])];
+    if (codes.length || ids.length) { where.push('id IN (' + placeholders(Math.max(1, candidateIds.length)) + ')'); params.push(...(candidateIds.length ? candidateIds : [-1])); }
+    const candidates = await DB.all('SELECT * FROM orders WHERE ' + where.join(' AND ') + ' ORDER BY id', params);
+    const rows = [];
+    const excluded = [];
+    for (const o of candidates) {
+      if (piecesTotalOf(o) <= 1) { await recordAllPieceScans(o, 'handover', user.id); rows.push(o); continue; }
+      const scannedIdx = handoverPiecesByOrder.get(o.id) || [];
+      let progress;
+      if (scannedIdx.length) progress = await recordPieceScans(o, 'handover', scannedIdx, user.id);
+      else {
+        const returnScanned = await pieceScanIndexes(o.id, 'return');
+        progress = returnScanned.length >= piecesTotalOf(o)
+          ? await recordAllPieceScans(o, 'handover', user.id)
+          : { count: returnScanned.length, total: piecesTotalOf(o), complete: false };
+      }
+      if (progress.complete) rows.push(o);
+      else excluded.push({ code: o.code, reason: 'قطع ناقصة: اتستلم ' + progress.count + ' من ' + progress.total + ' — ناقص قطعة؛ الشحنة لا تدخل إذن التسليم.' });
+    }
+    if (!rows.length) return err(res, 400, excluded.length ? 'لا شحنات كاملة القطع للتسليم: ' + excluded.map(x => x.code + ' (' + x.reason + ')').join('؛ ') : 'لا توجد مرتجعات بالمخزن لهذا الراسل لتسليمها.');
     let handoverId;
     await DB.transaction(async () => {
       handoverId = await DB.insertId('INSERT INTO return_handovers(merchant_id,order_count,codes_json,created_by) VALUES(?,?,?,?)',
@@ -2534,9 +2569,9 @@ async function api(req, res, url) {
         await DB.run("UPDATE orders SET custody_status='closed', custody_since=?, handover_id=?, handed_to_sender_at=?, version=version+1, updated_at=CURRENT_TIMESTAMP WHERE id IN (" + placeholders(chunk.length) + ") AND custody_status IN ('warehouse_return_final','warehouse_return') AND status<>'postponed'", [custodySqlStamp(), handoverId, custodySqlStamp(), ...chunk]);
       }
     });
-    await audit(user, 'warehouse.return_handover', 'merchant', merchantId, null, { handover_id: handoverId, count: rows.length });
+    await audit(user, 'warehouse.return_handover', 'merchant', merchantId, null, { handover_id: handoverId, count: rows.length, excluded: excluded.length });
     broadcastLocal('warehouse.handover', { merchant_id: merchantId, count: rows.length, by: user.name });
-    return send(res, 200, { ok: true, handover_id: handoverId, merchant, count: rows.length, codes: rows.map(r => r.code), orders: await warehouseRowsBatch(rows) });
+    return send(res, 200, { ok: true, handover_id: handoverId, merchant, count: rows.length, codes: rows.map(r => r.code), excluded, orders: await warehouseRowsBatch(rows) });
   }
 
   if (p === '/api/audit' && req.method === 'GET') {
@@ -3757,6 +3792,14 @@ async function tripCourierCloseBlockers(sectionId) {
   const orders = await tripCourierOrders(sectionId);
   const missing = orders.filter(o => !C.isParcelAccounted(o)).map(o => o.code || o.id);
   if (missing.length) blockers.push('طرود عائدة بلا تأكيد استلام مخزن: ' + missing.join(', '));
+  /* رجوع القطع: شحنة مرتجعة/مؤجلة متعددة القطع لا تُقفل تقفيلة مندوبها وقطع رجوعها ناقصة. */
+  for (const o of orders) {
+    if (piecesTotalOf(o) <= 1) continue;
+    if (!['returned', 'postponed', 'partial', 'cancelled'].includes(o.status)) continue;
+    const scanned = await pieceScanIndexes(o.id, 'return');
+    const missingPieces = missingPieceIndexes(o, scanned);
+    if (missingPieces.length) blockers.push('الشحنة ' + (o.code || o.id) + ': قطعة الرجوع ' + missingPieces.join('، ') + ' ناقصة الاستلام بالمخزن (اتستلم ' + scanned.length + ' من ' + piecesTotalOf(o) + ')');
+  }
   const pending = C.pendingEvasionCodes(orders);
   if (pending.length) blockers.push('طلبات تهرب بانتظار قرار المتابعة: ' + pending.join(', '));
   return blockers;

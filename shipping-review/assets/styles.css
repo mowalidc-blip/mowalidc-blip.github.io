@@ -164,7 +164,9 @@ tr:last-child td{border-bottom:0}
 /* البوليصة على الشاشة (معاينة/فحص): نفس تباعد الليبل والقيمة كما في الطباعة */
 .waybill-head{display:flex;justify-content:space-between;gap:4mm;border-bottom:1px solid #000;padding-bottom:2mm;margin-bottom:2mm}
 .waybill-cod-wrap{display:flex;gap:2mm;align-items:stretch;margin:2mm 0}
-.waybill-cod-wrap .waybill-cod{flex:1;margin:0;display:flex;align-items:center;justify-content:center}
+.waybill-cod-wrap .waybill-cod{flex:1;margin:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1mm}
+.waybill-cod-label{display:block}
+.waybill-cod-amount{display:block}
 .waybill-open{font-size:18px;font-weight:900;text-align:center;border:2px solid #000;padding:2mm;display:flex;align-items:center;justify-content:center;min-width:28mm}
 .waybill-cod{font-size:24px;font-weight:900;text-align:center;border:2px solid #000;padding:2mm;margin:2mm 0}
 .waybill-row{display:flex;gap:5mm}
