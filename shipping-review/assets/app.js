@@ -63,6 +63,28 @@ let whIntake = [];
 let whStored = [];
 let whAlerts = null;
 let warehouseSessionLocation = null;
+let warehouseSessionLocationAt = 0;
+let returnSessionCourierId = null;
+let returnSessionGeneral = false;
+let returnSessionAt = 0;
+const WAREHOUSE_SESSION_IDLE_MS = 10 * 60 * 1000;
+function activeWarehouseSessionLocation() {
+  if (warehouseSessionLocation && Date.now() - warehouseSessionLocationAt > WAREHOUSE_SESSION_IDLE_MS) {
+    warehouseSessionLocation = null;
+    warehouseSessionLocationAt = 0;
+    renderWarehouseLocationControls();
+  }
+  return warehouseSessionLocation;
+}
+function activeReturnSession() {
+  if (returnSessionCourierId && Date.now() - returnSessionAt > WAREHOUSE_SESSION_IDLE_MS) {
+    returnSessionCourierId = null;
+    returnSessionAt = 0;
+    renderWarehouseLocationControls();
+    toast('انتهت جلسة الرجوع بعد 10 دقائق بلا نشاط؛ امسح كود المندوب من جديد.', true);
+  }
+  return { courierId: returnSessionCourierId, general: returnSessionGeneral };
+}
 let warehouseLookupResults = [];
 let whReturnsCursor = null;
 let whIntakeCursor = null;
@@ -908,7 +930,7 @@ function renderCouriers() {
   if (openOnly) list = list.filter(c => ['out', 'awaiting_close'].includes(c.closing_state));
   const countEl = $('#couriersCount');
   if (countEl) countEl.textContent = list.length ? 'المعروض ' + list.length + ' مندوب' + (S.couriersBoardDate ? ' — ' + S.couriersBoardDate : '') : '';
-  const head = '<thead><tr><th>المندوب</th><th>خرج اليوم</th><th>اتسلم</th><th>مؤجل</th><th>مرتجع</th><th>لسه معاه</th><th>إنجاز</th><th>آخر نشاط</th><th>متوقع تحصيله</th><th>مسلم للخزنة</th><th>عجز/زيادة</th><th>حالة التقفيلة</th><th>تنبيهات</th><th>إجراءات</th></tr></thead>';
+  const head = '<thead><tr><th>المندوب</th><th>خرج اليوم</th><th>اتسلم</th><th>مؤجل</th><th>مرتجع</th><th>لسه معاه</th><th>إنجاز</th><th>آخر نشاط</th><th>متوقع تحصيله</th><th>مسلم للخزنة</th><th>عجز/زيادة</th><th>عجز طرود</th><th>نقل معلّق</th><th>حالة التقفيلة</th><th>تنبيهات</th><th>إجراءات</th></tr></thead>';
   const body = list.length ? list.map(c => {
     const variance = c.shortage > 0 ? '<span class="neg">عجز ' + moneyHtml(c.shortage) + '</span>' : c.surplus > 0 ? 'زيادة ' + moneyHtml(c.surplus) : moneyHtml(0);
     const closing = esc(c.closing_label) + (c.closing_state === 'closed' ? '<br><small>بواسطة ' + esc(c.closed_by || '') + ' — ' + esc(fmtDate(c.closed_at)) + '</small>' : '');
@@ -920,13 +942,13 @@ function renderCouriers() {
       '<td data-label="لسه معاه">' + numHtml(c.with_him) + (c.old_parcels ? '<br><small class="neg">منها ' + numHtml(c.old_parcels) + ' قديم</small>' : '') + '</td>' +
       '<td data-label="إنجاز">' + numHtml(c.progress_pct) + '%</td><td data-label="آخر نشاط">' + (c.last_activity_at ? esc(fmtDate(c.last_activity_at)) : '—') + '</td>' +
       '<td data-label="متوقع تحصيله">' + moneyHtml(c.expected_collected) + '</td><td data-label="مسلم للخزنة">' + moneyHtml(c.handed_to_treasury) + '</td>' +
-      '<td data-label="عجز/زيادة">' + variance + '</td><td data-label="حالة التقفيلة">' + closing + '</td><td data-label="تنبيهات">' + alerts + '</td>' +
+      '<td data-label="عجز/زيادة">' + variance + '</td><td data-label="عجز طرود">' + ((c.parcel_shortages || []).length ? '<span class="neg">' + (c.parcel_shortages || []).map(s => codeHtml(s.code)).join('<br>') + '</span>' : '—') + '</td><td data-label="نقل معلّق">' + ((c.pending_transfers || []).length ? (c.pending_transfers || []).map(t => codeHtml(t.code) + ' ← ' + esc(t.to_courier_name) + '<br><button type="button" data-office-transfer="' + t.request_id + '">اعتماد مكتب</button>').join('<br>') : '—') + '</td><td data-label="حالة التقفيلة">' + closing + '</td><td data-label="تنبيهات">' + alerts + '</td>' +
       '<td data-label="إجراءات"><span class="card-actions">' + actions + '</span></td></tr>';
-  }).join('') : '<tr><td colspan="14">' + emptyState('لا مناديب للعرض', openOnly ? 'لا مندوب لم يقفل بعد.' : 'لا مناديب مفعّلون بعد؛ أضف مندوبًا من الإعدادات والمستخدمين.') + '</td></tr>';
+  }).join('') : '<tr><td colspan="16">' + emptyState('لا مناديب للعرض', openOnly ? 'لا مندوب لم يقفل بعد.' : 'لا مناديب مفعّلون بعد؛ أضف مندوبًا من الإعدادات والمستخدمين.') + '</td></tr>';
   const totals = list.reduce((t, c) => ({ expected: t.expected + numVal(c.expected_collected), handed: t.handed + numVal(c.handed_to_treasury), shortage: t.shortage + numVal(c.shortage), surplus: t.surplus + numVal(c.surplus) }), { expected: 0, handed: 0, shortage: 0, surplus: 0 });
   const footVariance = (totals.shortage > 0 ? '<span class="neg">عجز ' + moneyHtml(totals.shortage) + '</span>' : '') + (totals.shortage > 0 && totals.surplus > 0 ? ' — ' : '') + (totals.surplus > 0 ? 'زيادة ' + moneyHtml(totals.surplus) : '') || moneyHtml(0);
-  const foot = list.length ? '<tfoot><tr><td data-label="الإجمالي"><strong>الإجمالي</strong></td><td colspan="7"></td><td data-label="متوقع تحصيله"><strong>' + moneyHtml(totals.expected) + '</strong></td><td data-label="مسلم للخزنة"><strong>' + moneyHtml(totals.handed) + '</strong></td><td data-label="عجز/زيادة">' + footVariance + '</td><td colspan="3"></td></tr></tfoot>' : '';
-  table.innerHTML = head + '<tbody>' + (guard ? '<tr><td colspan="14">' + guard + '</td></tr>' : body) + '</tbody>' + foot;
+  const foot = list.length ? '<tfoot><tr><td data-label="الإجمالي"><strong>الإجمالي</strong></td><td colspan="7"></td><td data-label="متوقع تحصيله"><strong>' + moneyHtml(totals.expected) + '</strong></td><td data-label="مسلم للخزنة"><strong>' + moneyHtml(totals.handed) + '</strong></td><td data-label="عجز/زيادة">' + footVariance + '</td><td colspan="5"></td></tr></tfoot>' : '';
+  table.innerHTML = head + '<tbody>' + (guard ? '<tr><td colspan="16">' + guard + '</td></tr>' : body) + '</tbody>' + foot;
   $$('[data-courier-code]', table).forEach(b => b.onclick = () => {
     const c = (S.couriersBoard || []).find(x => x.courier_user_id === Number(b.dataset.courierCode));
     if (!c) return;
@@ -940,6 +962,16 @@ function renderCouriers() {
   });
   $$('[data-courier-sheet]', table).forEach(b => b.onclick = () => courierRouteSheet(Number(b.dataset.courierSheet), b));
   $$('[data-courier-transfer]', table).forEach(b => b.onclick = () => transferParcelFlow(Number(b.dataset.courierTransfer)));
+  $$('[data-office-transfer]', table).forEach(b => b.onclick = () => officeApproveTransferFlow(Number(b.dataset.officeTransfer), b));
+}
+async function officeApproveTransferFlow(requestId, btn) {
+  await showModal({ title: 'اعتماد مكتب لنقل معلّق', bodyHtml: '<p>يُعتمد النقل بعد مكالمة مع المندوب المسلِّم، ويُسجل اعتمادك وسببه في سجل التدقيق.</p><label>سبب الاعتماد <input name="reason" required placeholder="مثال: كلمت المندوب ووافق"></label>', confirmText: 'اعتماد النقل', validate: v => !String(v.reason || '').trim() ? 'سبب الاعتماد مطلوب.' : '', onConfirm: async values => {
+    await withButtonLock(btn, async () => {
+      const r = await ApiClient.post('/api/courier/transfer-requests/' + requestId + '/office-approve', { reason: values.reason });
+      toast('اعتمد المكتب نقل الشحنة ' + (r.code || '') + '.');
+      await load();
+    }, { keepDisabledOnSuccess: true, loadingText: 'جاري الاعتماد…' });
+  } });
 }
 async function courierRouteSheet(courierId, btn) {
   const c = (S.couriersBoard || []).find(x => x.courier_user_id === courierId);
@@ -1109,6 +1141,50 @@ function pagerHtml(page, total, target) {
     '<span class="page-info">صفحة ' + numHtml(page) + ' من ' + numHtml(pages) + '</span>' +
     '<button type="button" data-pager="' + target + '" data-page="' + (page + 1) + '" ' + (page >= pages ? 'disabled' : '') + '>التالي</button>';
 }
+function whatsappButtonsHtml(o) {
+  if (!S || !['followup', 'office', 'manager'].includes(S.user.role)) return '';
+  const senderPhone = o.merchant_phone || ((indexes.merchants[o.merchant_id] || {}).phone || '');
+  const senderValid = isValidEgyptPhone(senderPhone);
+  const customerValid = isValidEgyptPhone(o.phone);
+  let html = '<button type="button" data-whatsapp-sender="' + o.id + '"' + (senderValid ? '' : ' disabled title="رقم هاتف الراسل غير صالح أو غير مسجل"') + '>إرسال الحالة واتساب للراسل</button>';
+  if (!senderValid) html += '<br><small class="neg">رقم هاتف الراسل غير صالح أو غير مسجل</small>';
+  html += ' <button type="button" data-whatsapp-customer="' + o.id + '"' + (customerValid ? '' : ' disabled title="رقم هاتف العميل غير صالح"') + '>واتساب للعميل</button>';
+  if (o.whatsapp_sender_notified_at) html += '<br><small>اتبلغ الراسل ' + esc(fmtDate(o.whatsapp_sender_notified_at)) + '</small>';
+  if (o.whatsapp_customer_notified_at) html += '<br><small>اتبلغ العميل ' + esc(fmtDate(o.whatsapp_customer_notified_at)) + '</small>';
+  return html;
+}
+async function sendWhatsappStatus(orderId, target, btn) {
+  const win = window.open('', '_blank');
+  try {
+    await withButtonLock(btn, async () => {
+      const r = await ApiClient.post('/api/orders/' + orderId + '/whatsapp-notify', { target });
+      if (win) win.location.href = r.wa_url;
+      else window.open(r.wa_url, '_blank');
+      toast('فُتح واتساب برسالة الحالة؛ اضغط إرسال هناك لإتمام الإرسال.');
+      await load();
+    }, { keepDisabledOnSuccess: true, loadingText: 'جاري تجهيز الرسالة…' });
+  } catch (e) {
+    if (win) win.close();
+    toast(e.message, true);
+  }
+}
+function bindWhatsappButtons(root) {
+  $$('[data-whatsapp-sender]', root).forEach(b => b.onclick = () => sendWhatsappStatus(Number(b.dataset.whatsappSender), 'sender', b));
+  $$('[data-whatsapp-customer]', root).forEach(b => b.onclick = () => sendWhatsappStatus(Number(b.dataset.whatsappCustomer), 'customer', b));
+}
+async function linkBarcodeFlow(orderId, btn) {
+  const o = orderById(orderId);
+  if (!o) return;
+  const body = '<p>امسح ملصق باركود الشركة أو اكتبه لربطه بالشحنة ' + codeHtml(o.code) + '. بعد الربط يعمل الملصق في الاستلام والإسناد والرجوع والبحث.</p>' +
+    '<label>باركود الشركة <input name="external_ref" required placeholder="امسح الملصق هنا" value="' + esc(o.external_ref || '') + '"></label>';
+  await showModal({ title: 'ربط باركود الشركة', bodyHtml: body, confirmText: 'ربط الباركود', validate: v => !String(v.external_ref || '').trim() ? 'امسح أو اكتب باركود الشركة.' : '', onConfirm: async values => {
+    await withButtonLock(btn, async () => {
+      await ApiClient.post('/api/orders/' + orderId + '/external-ref', { external_ref: values.external_ref });
+      toast('رُبط باركود الشركة بالشحنة ' + o.code + '.');
+      await load();
+    }, { keepDisabledOnSuccess: true, loadingText: 'جاري الربط…' });
+  } });
+}
 function renderOrders() {
   const table = $('#ordersTable');
   if (!table || !S || !['manager', 'office'].includes(S.user.role)) return;
@@ -1124,7 +1200,7 @@ function renderOrders() {
     const officeDeliverable = ['warehouse_ready', 'warehouse_postponed'].includes(o.custody_status) && o.status !== 'delivered' && !o.settled;
     return '<tr>' +
       '<td data-label="تحديد"><input type="checkbox" class="ordCheck" value="' + o.id + '" ' + (selectedOrders.has(Number(o.id)) ? 'checked' : '') + ' aria-label="تحديد الشحنة ' + esc(o.code) + '"></td>' +
-      '<td data-label="الكود">' + codeHtml(o.code) + (o.settled ? ' <span class="badge badge-settled">مُسوّاة</span>' : '') + (o.needs_review ? ' <span class="badge badge-red">محتاجة مراجعة</span>' : '') + (o.prepaid ? ' <span class="badge badge-ok">مدفوع مسبقًا</span>' : '') + '<br><small>' + esc(fmtDate(o.created_at)) + '</small></td>' +
+      '<td data-label="الكود">' + codeHtml(o.code) + (o.settled ? ' <span class="badge badge-settled">مُسوّاة</span>' : '') + (o.needs_review ? ' <span class="badge badge-red">محتاجة مراجعة</span>' : '') + (o.prepaid ? ' <span class="badge badge-ok">مدفوع مسبقًا</span>' : '') + (o.external_ref ? '<br><small>باركود الشركة: <bdi dir="ltr">' + esc(o.external_ref) + '</bdi></small>' : '') + '<br><small>' + esc(fmtDate(o.created_at)) + '</small></td>' +
       '<td data-label="الراسل">' + esc(merchantName(o.merchant_id)) + '</td>' +
       '<td data-label="العميل">' + esc(o.customer_name) + '<br>' + phoneHtml(o.phone) + '</td>' +
       '<td data-label="المنطقة">' + esc(areaName(o)) + '</td>' +
@@ -1144,6 +1220,8 @@ function renderOrders() {
         (!o.settled && !(trip && (trip.section_status || trip.status) === 'closed') && !['delivered', 'partial', 'lost', 'damaged'].includes(o.status) ? '<button type="button" data-incident-order="' + o.id + '">مفقود / تالف</button>' : '') +
         (S.user.role === 'manager' && !o.settled && !o.statement_id && !o.incident_type && ['warehouse_ready', 'warehouse_postponed', 'warehouse_return_final'].includes(o.custody_status) ? '<button type="button" data-warehouse-incident="' + o.id + '">حادثة مخزنية</button>' : '') +
         (o.status === 'postponed' && o.custody_status === 'warehouse_postponed' && !o.settled && !o.statement_id && !o.incident_type ? '<button type="button" data-return-convert="' + o.id + '">إرجاع للراسل</button>' : '') +
+        '<button type="button" data-link-barcode="' + o.id + '">' + (o.external_ref ? 'تغيير باركود الشركة' : 'ربط باركود الشركة') + '</button>' +
+        whatsappButtonsHtml(o) +
       '</td></tr>';
   }).join('');
   const ordGuard = listGuardHtml('orders', 'جاري تحميل الشحنات…', 'تعذر تحميل الشحنات');
@@ -1168,6 +1246,8 @@ function renderOrders() {
   $$('[data-warehouse-incident]', table).forEach(b => b.onclick = () => warehouseIncidentFlow(Number(b.dataset.warehouseIncident), b));
   $$('[data-return-convert]', table).forEach(b => b.onclick = () => returnConversionFlow([Number(b.dataset.returnConvert)], b));
   $$('[data-review-cod]', table).forEach(b => b.onclick = () => reviewCodFlow(Number(b.dataset.reviewCod)));
+  $$('[data-link-barcode]', table).forEach(b => b.onclick = () => linkBarcodeFlow(Number(b.dataset.linkBarcode), b));
+  bindWhatsappButtons(table);
   refreshActionStates();
 }
 async function reviewCodFlow(orderId) {
@@ -1198,6 +1278,7 @@ async function editOrderFlow(orderId, btn) {
     '<label class="check"><input name="allow_open" type="checkbox"' + (o.allow_open ? ' checked' : '') + '> مسموح للعميل بفتح الطرد</label>' +
     '<label>عدد القطع <input name="pieces_count" type="number" min="1" step="1" value="' + esc(o.pieces_count || 1) + '"></label>' +
     '<label>رقم أوردر الراسل <input name="sender_order_ref" value="' + esc(o.sender_order_ref || '') + '"></label>' +
+    '<label>باركود الشركة <input name="external_ref" value="' + esc(o.external_ref || '') + '" placeholder="امسح ملصق باركود الشركة (اختياري)"></label>' +
     '<label>هاتف ثانٍ <input name="phone2" value="' + esc(o.phone2 || '') + '"></label>' +
     '<label>وصف المحتوى <input name="content_desc" value="' + esc(o.content_desc || '') + '"></label>' +
     '<label>ملاحظات <input name="notes" value="' + esc(o.notes || '') + '"></label>' +
@@ -1212,7 +1293,7 @@ async function editOrderFlow(orderId, btn) {
   }, onConfirm: async values => {
     if (!navigator.onLine || sessionExpired) throw new Error('تعديل بيانات الشحنة يحتاج اتصالًا وجلسة نشطة.');
     await withButtonLock(btn, async () => {
-      const r = await ApiClient.post('/api/orders/' + orderId + '/edit', { customer_name: values.customer_name, phone: values.phone, address: values.address, area_id: Number(values.area_id), cod_amount: values.prepaid ? 0 : Number(values.cod_amount), prepaid: !!values.prepaid, multiplier: Number(values.multiplier), extra_bearer: values.extra_bearer, allow_open: !!values.allow_open, notes: values.notes, pieces_count: Number(values.pieces_count) || 1, sender_order_ref: values.sender_order_ref || '', phone2: values.phone2 || '', content_desc: values.content_desc || '', reason: values.reason || '' });
+      const r = await ApiClient.post('/api/orders/' + orderId + '/edit', { customer_name: values.customer_name, phone: values.phone, address: values.address, area_id: Number(values.area_id), cod_amount: values.prepaid ? 0 : Number(values.cod_amount), prepaid: !!values.prepaid, multiplier: Number(values.multiplier), extra_bearer: values.extra_bearer, allow_open: !!values.allow_open, notes: values.notes, pieces_count: Number(values.pieces_count) || 1, sender_order_ref: values.sender_order_ref || '', external_ref: values.external_ref || '', phone2: values.phone2 || '', content_desc: values.content_desc || '', reason: values.reason || '' });
       toast(r.refrozen ? 'تم حفظ التعديل وإعادة تجميد الأسعار.' : 'تم حفظ التعديل.');
       await load();
     }, { keepDisabledOnSuccess: true, loadingText: 'جاري حفظ التعديل…' });
@@ -1305,9 +1386,24 @@ async function confirmWarehouseReceipt(orderId, exchange, btn) {
   if (!canReceiveWarehouse()) return toast('تأكيد استلام المخزن صلاحية أمين المخزن أو المدير.', true);
   const o = orderById(orderId);
   if (!o) return;
+  const sessionLoc = activeWarehouseSessionLocation();
+  const retSession = activeReturnSession();
+  const ownerId = Number(o.courier_user_id || (o.current_trip || {}).courier_user_id || (o.last_trip || {}).courier_user_id || 0);
+  if (o.custody_status === 'with_courier') {
+    if (!retSession.courierId) {
+      toast('الطرد بعهدة مندوب؛ امسح كود المندوب لفتح جلسة الرجوع من شاشة المخزن أولًا.', true);
+      navigate('warehouse', { focus: '#scanCode' });
+      return;
+    }
+    if (ownerId && Number(retSession.courierId) !== ownerId) {
+      toast('جلسة الرجوع الحالية ليست لمندوب عهدة هذا الطرد؛ افتح جلسة صاحب العهدة أولًا.', true);
+      navigate('warehouse', { focus: '#scanCode' });
+      return;
+    }
+  }
   await confirmAction('تأكيد استلام المخزن', '<p>سيُسجل استلام الطرد الخاص بالشحنة ' + codeHtml(o.code) + ' بالمخزن.</p><p>العميل: ' + esc(o.customer_name) + ' — الحالة: ' + esc(STATUSES[o.status] || '') + (exchange ? ' — طرد بديل' : '') + '</p>', 'تأكيد الاستلام', async () => {
     await withButtonLock(btn, async () => {
-      await queueEvent(newEvent('order.warehouse', o, { exchange: !!exchange, session_location_code: warehouseSessionLocation ? (warehouseSessionLocation.scan_code || ('LOC-' + warehouseSessionLocation.code)) : '' }));
+      await queueEvent(newEvent('order.warehouse', o, { exchange: !!exchange, session_location_code: sessionLoc ? (sessionLoc.scan_code || ('LOC-' + sessionLoc.code)) : '', return_courier_user_id: retSession.courierId || null, general_intake: retSession.general && o.custody_status !== 'with_courier' }));
       o.warehouse_received = true;
       if (exchange) o.exchange_received = true;
       o.version = (o.version || 1) + 1;
@@ -1872,7 +1968,7 @@ function beep(freq, ms) {
     if (!ctx) return;
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
-    osc.frequency.value = freq;
+    osc.frequency.value = freq === true ? 880 : freq === false ? 220 : (freq || 880);
     osc.connect(gain); gain.connect(ctx.destination);
     gain.gain.value = 0.15;
     osc.start();
@@ -1898,11 +1994,25 @@ async function scanReceive(code) {
   lastScanAt = now;
   scanBusy = true;
   try {
+    const courierMatch = String(code || '').trim().match(/^C-(\d+)$/i);
+    if (courierMatch) {
+      const courier = ((S && S.couriers) || []).find(c => Number(c.id) === Number(courierMatch[1]));
+      if (!courier) throw new Error('كود مندوب غير معروف: ' + code);
+      returnSessionCourierId = Number(courier.id);
+      returnSessionGeneral = false;
+      returnSessionAt = Date.now();
+      renderWarehouseLocationControls();
+      beep(660, 100);
+      if (box) box.className = 'scan-box scan-ok';
+      if (result) result.textContent = 'بدأت جلسة رجوع للمندوب ' + courier.name + '. امسح طروده الراجعة الآن.';
+      return;
+    }
     if (/^LOC-/i.test(String(code || '').trim())) {
       const locCode = String(code).replace(/^LOC-/i, '').trim().toUpperCase();
       const loc = ((S && S.warehouse_locations) || []).find(l => String(l.code || '').toUpperCase() === locCode);
       if (!loc) throw new Error('كود مكان غير معروف: ' + code + ' — أضفه من الإعدادات/البيانات الأساسية أولًا.');
       warehouseSessionLocation = loc;
+      warehouseSessionLocationAt = Date.now();
       renderWarehouseLocationControls();
       beep(660, 100);
       if (box) box.className = 'scan-box scan-ok';
@@ -1910,9 +2020,11 @@ async function scanReceive(code) {
       return;
     }
     const payload = { mode: 'auto', codes: [code] };
-    if (warehouseSessionLocation) payload.session_location_code = warehouseSessionLocation.scan_code || ('LOC-' + warehouseSessionLocation.code);
-    const retSel = $('#returnSessionCourier');
-    if (retSel && retSel.value) payload.return_courier_user_id = Number(retSel.value);
+    const sessionLoc = activeWarehouseSessionLocation();
+    if (sessionLoc) { payload.session_location_code = sessionLoc.scan_code || ('LOC-' + sessionLoc.code); warehouseSessionLocationAt = Date.now(); }
+    const retSession = activeReturnSession();
+    if (retSession.courierId) { payload.return_courier_user_id = retSession.courierId; returnSessionAt = Date.now(); }
+    else if (retSession.general) payload.general_intake = true;
     const r = await ApiClient.post('/api/warehouse/receive-bulk', payload);
     const item = (r.results || [])[0] || {};
     if (item.result === 'custody_conflict') {
@@ -1963,7 +2075,7 @@ async function scanReceive(code) {
   const input = $('#scanCode');
   if (input) {
     input.value = '';
-    if (document.activeElement === input || !isInteractiveElement(document.activeElement)) input.focus();
+    input.focus();
   }
 }
 function isInteractiveElement(el) {
@@ -1989,6 +2101,8 @@ function custodyFlagsHtml(o) {
   return html;
 }
 function renderWarehouseLocationControls() {
+  if (warehouseSessionLocation && Date.now() - warehouseSessionLocationAt > WAREHOUSE_SESSION_IDLE_MS) { warehouseSessionLocation = null; warehouseSessionLocationAt = 0; }
+  if (returnSessionCourierId && Date.now() - returnSessionAt > WAREHOUSE_SESSION_IDLE_MS) { returnSessionCourierId = null; returnSessionAt = 0; }
   const locations = (S && S.warehouse_locations) || [];
   const sel = $('#warehouseLocationSelect');
   if (sel) {
@@ -1999,13 +2113,21 @@ function renderWarehouseLocationControls() {
   const retSel = $('#returnSessionCourier');
   if (retSel) {
     const couriers = (S && S.couriers) || [];
-    const current = retSel.value || '';
-    retSel.innerHTML = '<option value="">رجوع عام — بلا جلسة مندوب</option>' + couriers.map(c => '<option value="' + c.id + '">جلسة رجوع: ' + esc(c.name) + '</option>').join('');
-    if (current) retSel.value = current;
+    retSel.innerHTML = '<option value="">امسح كود المندوب لفتح جلسة الرجوع</option><option value="general">استلام من غير مندوب (راسل / مكتب)</option>' + couriers.map(c => '<option value="' + c.id + '">جلسة رجوع: ' + esc(c.name) + '</option>').join('');
+    retSel.value = returnSessionGeneral ? 'general' : (returnSessionCourierId ? String(returnSessionCourierId) : '');
+  }
+  const retStatus = $('#returnSessionStatus');
+  if (retStatus) {
+    const courier = returnSessionCourierId ? ((S && S.couriers) || []).find(c => Number(c.id) === Number(returnSessionCourierId)) : null;
+    retStatus.textContent = courier
+      ? 'جلسة رجوع: ' + courier.name + ' — امسح طروده الراجعة؛ طرد مندوب آخر يذهب رف المشاكل.'
+      : returnSessionGeneral
+        ? 'استلام من غير مندوب (راسل / مكتب) — لطرود الراسل فقط؛ طرد بعهدة مندوب يذهب رف المشاكل.'
+        : 'امسح كود المندوب لفتح جلسة الرجوع قبل مسح طروده الراجعة.';
   }
   const session = $('#locationSession');
   if (session) session.textContent = warehouseSessionLocation
-    ? 'جلسة مكان: ' + (warehouseSessionLocation.scan_code || ('LOC-' + warehouseSessionLocation.code)) + ' — ' + warehouseSessionLocation.name + ' (كل الطرود التالية على هذا الرف حتى مسح رف آخر)'
+    ? 'جلسة مكان: ' + (warehouseSessionLocation.scan_code || ('LOC-' + warehouseSessionLocation.code)) + ' — ' + warehouseSessionLocation.name + ' (كل الطرود التالية على هذا الرف حتى مسح رف آخر؛ تنتهي بعد 10 دقائق خمول)'
     : 'جلسة مكان: تلقائي — العادي على رف فرز منطقته، والمرتجع/اللاغي على رف راسله، والمؤجل على رف تاريخه.';
 }
 function renderWarehouse() {
@@ -2094,8 +2216,9 @@ function warehouseLookupCardHtml(o) {
     '<p><strong>العهدة الحالية:</strong> ' + esc(o.custody_summary || o.custody_label || '') + '</p>' +
     (o.warehouse_location ? '<p class="warehouse-location-big">' + esc(o.warehouse_location.scan_code || ('LOC-' + o.warehouse_location.code)) + ' — ' + esc(o.warehouse_location.name) + '</p>' : '') +
     '<p>آخر مسح: ' + (o.last_scan_at ? esc(o.last_scan_label || '') + ' — ' + esc(fmtDate(o.last_scan_at)) + (o.last_scan_by ? ' — بواسطة ' + esc(o.last_scan_by) : '') : 'لا مسح مسجل') + '</p>' +
-    '<p>الراسل: ' + esc(merchantName(o.merchant_id)) + ' — المنطقة: ' + esc(areaName(o)) + ' — الهاتف: ' + phoneHtml(o.phone) + '</p>' +
+    '<p>الراسل: ' + esc(merchantName(o.merchant_id)) + ' — المنطقة: ' + esc(areaName(o)) + ' — الهاتف: ' + phoneHtml(o.phone) + (o.external_ref ? ' — باركود الشركة: <bdi dir="ltr">' + esc(o.external_ref) + '</bdi>' : '') + '</p>' +
     '<div class="card-actions"><button type="button" class="big" data-lookup-not-found="' + o.id + '">مش لاقيه</button>' +
+    '<button type="button" class="big" data-lookup-barcode="' + o.id + '">' + (o.external_ref ? 'تغيير باركود الشركة' : 'ربط باركود الشركة') + '</button>' +
     (canRegister ? '<button type="button" class="primary big" data-register-warehouse="' + o.id + '">تسجيل وجوده بالمخزن</button>' : '') + '</div></article>';
 }
 function renderWarehouseLookup() {
@@ -2104,6 +2227,7 @@ function renderWarehouseLookup() {
   box.innerHTML = warehouseLookupResults.length ? warehouseLookupResults.map(warehouseLookupCardHtml).join('') : emptyState('لا نتائج', 'جرّب كود الأوردر أو رقم الهاتف أو جزءًا من اسم العميل.');
   $$('[data-lookup-not-found]', box).forEach(b => b.onclick = () => markNotFound(Number(b.dataset.lookupNotFound), b));
   $$('[data-register-warehouse]', box).forEach(b => b.onclick = () => registerInWarehouseFlow(Number(b.dataset.registerWarehouse), b));
+  $$('[data-lookup-barcode]', box).forEach(b => b.onclick = () => linkBarcodeFlow(Number(b.dataset.lookupBarcode), b));
 }
 async function warehouseLookup() {
   const input = $('#warehouseLookupInput');
@@ -2169,7 +2293,7 @@ function renderFollowup() {
         (e.photo_path ? '<p><a href="' + esc(e.photo_path) + '" target="_blank" rel="noopener">فتح صورة إثبات التهرب</a></p>' : '<p class="warn">لا توجد صورة مرفوعة بعد.</p>') +
         '<p class="muted">وصل الطلب في ' + esc(fmtDate(e.created_at)) + '</p>' +
         contactLinks(o, { lat: e.lat, lng: e.lng }) +
-        '<div class="card-actions"><button type="button" class="primary big" data-ev-approve="' + e.id + '" ' + (e.photo_path ? '' : 'disabled title="الاعتماد يشترط صورة إثبات؛ الصورة لم تصل بعد."') + '>اعتماد التهرب</button><button type="button" class="big" data-ev-reject="' + e.id + '">رفض الطلب</button></div></article>';
+        '<div class="card-actions"><button type="button" class="primary big" data-ev-approve="' + e.id + '" ' + (e.photo_path ? '' : 'disabled title="الاعتماد يشترط صورة إثبات؛ الصورة لم تصل بعد."') + '>اعتماد التهرب</button><button type="button" class="big" data-ev-reject="' + e.id + '">رفض الطلب</button>' + whatsappButtonsHtml(o) + '</div></article>';
     }).join('') : emptyState('لا توجد طلبات تهرب بانتظار القرار', 'عند إرسال مندوب طلب تهرب سيظهر هنا مع الصورة والموقع ووسائل الاتصال.');
   } else if (['postponed', 'returned', 'cancelled'].includes(followupTab)) {
     const list = (followupTab === 'postponed' ? postponed : followupTab === 'returned' ? returnedList : cancelled).filter(matchOrder);
@@ -2182,7 +2306,7 @@ function renderFollowup() {
         '<label>أو كل مؤجلات راسل <select id="fuConvertMerchant">' + (S.merchants || []).map(m => '<option value="' + m.id + '">' + esc(m.name) + '</option>').join('') + '</select></label>' +
         '<button type="button" data-return-convert-merchant>إرجاع مؤجلات الراسل</button></div>'
       : '';
-    html = list.length ? bulkBar + list.map(o => '<article class="followup-card"><h4>' + (convertible(o) ? '<label><input type="checkbox" class="fuConvertCheck" value="' + o.id + '" aria-label="تحديد الشحنة ' + esc(o.code) + ' للإرجاع"> </label>' : '') + codeHtml(o.code) + ' — ' + esc(o.customer_name) + '</h4><p>' + statusBadge(o.status) + ' — الهاتف: ' + phoneHtml(o.phone) + '</p><p>العنوان: ' + esc(o.address || '—') + ' — المنطقة: ' + esc(areaName(o)) + ' — الراسل: ' + esc(merchantName(o.merchant_id)) + '</p>' + (reasonText(o) ? '<p><strong>' + esc(reasonText(o)) + '</strong></p>' : '') + (o.notes ? '<p>ملاحظات: ' + esc(o.notes) + '</p>' : '') + '<p class="muted">تاريخ الشحنة: ' + esc(fmtDate(o.created_at)) + (o.postpone_count ? ' — مرات التأجيل: ' + numHtml(o.postpone_count) + (o.merchant_max_attempts ? ' من ' + numHtml(o.merchant_max_attempts) : '') : '') + (o.postpone_until ? ' — مؤجلة حتى: ' + esc(o.postpone_until) : '') + '</p>' + contactLinks(o) + (convertible(o) ? '<div class="card-actions"><button type="button" class="big" data-return-convert="' + o.id + '">إرجاع للراسل</button></div>' : '') + '</article>').join('') : emptyState(emptyTitle, 'ستظهر الشحنات هنا عند تسجيلها بهذه الحالة مع سببها.');
+    html = list.length ? bulkBar + list.map(o => '<article class="followup-card"><h4>' + (convertible(o) ? '<label><input type="checkbox" class="fuConvertCheck" value="' + o.id + '" aria-label="تحديد الشحنة ' + esc(o.code) + ' للإرجاع"> </label>' : '') + codeHtml(o.code) + ' — ' + esc(o.customer_name) + '</h4><p>' + statusBadge(o.status) + ' — الهاتف: ' + phoneHtml(o.phone) + '</p><p>العنوان: ' + esc(o.address || '—') + ' — المنطقة: ' + esc(areaName(o)) + ' — الراسل: ' + esc(merchantName(o.merchant_id)) + '</p>' + (reasonText(o) ? '<p><strong>' + esc(reasonText(o)) + '</strong></p>' : '') + (o.notes ? '<p>ملاحظات: ' + esc(o.notes) + '</p>' : '') + '<p class="muted">تاريخ الشحنة: ' + esc(fmtDate(o.created_at)) + (o.postpone_count ? ' — مرات التأجيل: ' + numHtml(o.postpone_count) + (o.merchant_max_attempts ? ' من ' + numHtml(o.merchant_max_attempts) : '') : '') + (o.postpone_until ? ' — مؤجلة حتى: ' + esc(o.postpone_until) : '') + '</p>' + contactLinks(o) + '<div class="card-actions">' + (convertible(o) ? '<button type="button" class="big" data-return-convert="' + o.id + '">إرجاع للراسل</button>' : '') + whatsappButtonsHtml(o) + '</div></article>').join('') : emptyState(emptyTitle, 'ستظهر الشحنات هنا عند تسجيلها بهذه الحالة مع سببها.');
   } else {
     const list = decisions.filter(e => matchOrder(orderById(e.order_id)));
     count = list.length;
@@ -2193,6 +2317,7 @@ function renderFollowup() {
   box.innerHTML = fuGuard || html;
   $$('[data-ev-approve]', box).forEach(b => b.onclick = () => evDecisionFlow(b.dataset.evApprove, 'approve', b));
   $$('[data-ev-reject]', box).forEach(b => b.onclick = () => evDecisionFlow(b.dataset.evReject, 'reject', b));
+  bindWhatsappButtons(box);
   $$('[data-return-convert]', box).forEach(b => b.onclick = () => returnConversionFlow([Number(b.dataset.returnConvert)], b));
   const selBtn = box.querySelector('[data-return-convert-selected]');
   if (selBtn) selBtn.onclick = () => {
@@ -2302,15 +2427,18 @@ async function courierTransferScan() {
   if (!code) return toast('امسح كود الطرد أولًا.', true);
   try {
     const r = await ApiClient.post('/api/courier/transfer-scan', { code });
+    beep(true);
     if (result) result.textContent = r.message || 'سُجل مسح النقل.';
     toast(r.message || 'سُجل مسح النقل.');
-    if (input) input.value = '';
     await loadRouteData('courier');
     renderCourier();
   } catch (e) {
+    beep(false);
     if (result) result.textContent = e.message;
     toast(e.message, true);
   }
+  const again = $('#transferScanCode');
+  if (again) { again.value = ''; again.focus(); }
 }
 function renderCourier() {
   const box = $('#courierOrders');
@@ -3097,7 +3225,19 @@ function bindEvents() {
   if (warehouseLocationSelect) warehouseLocationSelect.addEventListener('change', () => {
     const id = Number(warehouseLocationSelect.value || 0);
     warehouseSessionLocation = id ? ((S && S.warehouse_locations) || []).find(l => Number(l.id) === id) || null : null;
+    warehouseSessionLocationAt = warehouseSessionLocation ? Date.now() : 0;
     renderWarehouseLocationControls();
+    const scanInput = $('#scanCode');
+    if (scanInput) scanInput.focus();
+  });
+  const returnSessionSelect = $('#returnSessionCourier');
+  if (returnSessionSelect) returnSessionSelect.addEventListener('change', () => {
+    if (returnSessionSelect.value === 'general') { returnSessionCourierId = null; returnSessionGeneral = true; returnSessionAt = 0; }
+    else if (returnSessionSelect.value) { returnSessionCourierId = Number(returnSessionSelect.value); returnSessionGeneral = false; returnSessionAt = Date.now(); }
+    else { returnSessionCourierId = null; returnSessionGeneral = false; returnSessionAt = 0; }
+    renderWarehouseLocationControls();
+    const scanInput = $('#scanCode');
+    if (scanInput) scanInput.focus();
   });
   const transferScanBtn = $('#transferScanBtn');
   if (transferScanBtn) transferScanBtn.onclick = () => courierTransferScan();
@@ -3144,7 +3284,7 @@ function bindEvents() {
       phone2: normalizePhone(fd.get('phone2') || ''),
       address: fd.get('address'), area_id: Number(fd.get('area_id')), cod_amount: prepaidChecked ? 0 : fd.get('cod_amount'), prepaid: prepaidChecked ? 1 : 0, multiplier: fd.get('multiplier'),
       extra_bearer: fd.get('extra_bearer'), is_exchange: !!fd.get('is_exchange'), allow_open: !!fd.get('allow_open'), notes: String(fd.get('notes') || ''),
-      pieces_count: Math.max(1, Math.floor(numVal(fd.get('pieces_count'))) || 1), sender_order_ref: String(fd.get('sender_order_ref') || '').trim(), content_desc: String(fd.get('content_desc') || '').trim()
+      pieces_count: Math.max(1, Math.floor(numVal(fd.get('pieces_count'))) || 1), sender_order_ref: String(fd.get('sender_order_ref') || '').trim(), external_ref: String(fd.get('external_ref') || '').trim(), content_desc: String(fd.get('content_desc') || '').trim()
     };
     const photoFile = form.elements.order_photo && form.elements.order_photo.files[0];
     let photoDataUrl = '';
@@ -3253,7 +3393,7 @@ function bindEvents() {
       const courierMatch = code.match(/^C-(\d+)$/i);
       if (courierMatch) {
         const c = (S.couriersBoard || []).find(x => x.courier_user_id === Number(courierMatch[1])) || (S.couriers || []).find(x => x.id === Number(courierMatch[1]));
-        if (!c) { beep(false); resultEl.textContent = 'كود مندوب غير معروف: ' + code; return toast('كود مندوب غير معروف: ' + code, true); }
+        if (!c) { beep(false); resultEl.textContent = 'كود مندوب غير معروف: ' + code; $('#scanAssignCode').value = ''; $('#scanAssignCode').focus(); return toast('كود مندوب غير معروف: ' + code, true); }
         const switched = scanSession && scanSession.courier_user_id !== (c.courier_user_id || c.id);
         setScanSession(c);
         beep(true); if (switched) setTimeout(() => beep(true), 140);
@@ -3263,7 +3403,7 @@ function bindEvents() {
         return;
       }
       /* مسح شحنة بلا جلسة نشطة خطأ واضح؛ لا إسناد لاختيار قائمة غير مقصود. */
-      if (!scanSession) { beep(false); resultEl.textContent = 'لا جلسة إسناد نشطة؛ امسح كود المندوب أو اختره من القائمة أولًا.'; return toast('لا جلسة إسناد نشطة؛ امسح كود المندوب أو اختره من القائمة أولًا.', true); }
+      if (!scanSession) { beep(false); resultEl.textContent = 'لا جلسة إسناد نشطة؛ امسح كود المندوب أو اختره من القائمة أولًا.'; $('#scanAssignCode').value = ''; $('#scanAssignCode').focus(); return toast('لا جلسة إسناد نشطة؛ امسح كود المندوب أو اختره من القائمة أولًا.', true); }
       const courierId = scanSession.courier_user_id;
       try {
         await withButtonLock(scanAssignBtn, async () => {
@@ -3308,7 +3448,7 @@ function bindEvents() {
           renderScanSession();
           $('#scanAssignCode').focus();
         }, { loadingText: 'جاري الإسناد…' });
-      } catch (err) { beep(false); resultEl.textContent = err.message; toast(err.message, true); }
+      } catch (err) { beep(false); resultEl.textContent = err.message; $('#scanAssignCode').value = ''; $('#scanAssignCode').focus(); toast(err.message, true); }
     };
     scanAssignBtn.onclick = runScanAssign;
     $('#scanAssignCode').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); runScanAssign(); } });

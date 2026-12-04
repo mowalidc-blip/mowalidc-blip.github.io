@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>سيستم شركة شحن</title>
-<link rel="stylesheet" href="assets/styles.css?v=19">
+<link rel="stylesheet" href="assets/styles.css?v=20">
 </head>
 <body>
 <div id="globalProgress" class="global-progress" aria-hidden="true"><span></span></div>
@@ -116,6 +116,9 @@
             </label>
             <label>رقم أوردر الراسل
               <input name="sender_order_ref" placeholder="مرجع الأوردر عند الراسل (اختياري)">
+            </label>
+            <label>باركود الشركة
+              <input name="external_ref" placeholder="امسح ملصق باركود الشركة (اختياري)" autocomplete="off">
             </label>
             <label class="wide">وصف مختصر للمحتوى
               <input name="content_desc" placeholder="مثال: ملابس — يظهر على البوليصة (اختياري)">
@@ -318,12 +321,13 @@
         <h3>الفرز واستلام الطرود</h3>
         <p class="muted">امسح الكود أو اكتبه ثم اضغط Enter؛ الاستلام فوري مع تنبيه صوتي وبصري. الشاشة لاستلام الشحنات من الرواسل والطرود الراجعة فقط، دون أسعار أو كشوف حساب.</p>
         <div id="scanBox" class="scan-box">
-          <label for="scanCode">كود الشحنة أو كود مكان LOC</label>
-          <input id="scanCode" type="text" inputmode="text" autocomplete="off" placeholder="امسح كود الرف LOC مرة واحدة ثم امسح الطرود، أو امسح كود الشحنة">
+          <label for="scanCode">كود الشحنة أو باركود الشركة أو كود مكان LOC أو كود مندوب C-</label>
+          <input id="scanCode" type="text" inputmode="text" autocomplete="off" placeholder="امسح كود المندوب لفتح جلسة الرجوع، أو كود الرف LOC، أو كود الشحنة/باركود الشركة">
           <div class="filters">
             <select id="warehouseLocationSelect" aria-label="جلسة مكان المخزن"><option value="">مكان تلقائي حسب نوع الطرد</option></select>
-            <select id="returnSessionCourier" aria-label="جلسة رجوع مندوب"><option value="">رجوع عام — بلا جلسة مندوب</option></select>
+            <select id="returnSessionCourier" aria-label="جلسة رجوع مندوب"><option value="">امسح كود المندوب لفتح جلسة الرجوع</option><option value="general">استلام من غير مندوب (راسل / مكتب)</option></select>
           </div>
+          <p id="returnSessionStatus" class="scan-result" aria-live="polite">امسح كود المندوب لفتح جلسة الرجوع قبل مسح طروده الراجعة.</p>
           <p id="locationSession" class="scan-result" aria-live="polite">جلسة مكان: تلقائي — العادي على رف فرز منطقته، والمرتجع/اللاغي على رف راسله، والمؤجل على رف تاريخه.</p>
           <p id="scanResult" class="scan-result" aria-live="polite"></p>
           <div id="scanNext" class="import-next"></div>
@@ -532,7 +536,7 @@
 </div>
 
 <div id="printArea" class="print-area" aria-hidden="true"></div>
-<script src="assets/calc.js?v=19"></script>
-<script src="assets/app.js?v=19"></script>
+<script src="assets/calc.js?v=20"></script>
+<script src="assets/app.js?v=20"></script>
 </body>
 </html>

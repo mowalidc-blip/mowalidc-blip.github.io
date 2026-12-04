@@ -17,7 +17,7 @@ let sqlite = null;
 let pool = null;
 let initPromise = null;
 /* عند تغيير الجداول أو الفهارس أو الترحيلات يجب رفع هذه النسخة حتى تُعاد التهيئة مرة واحدة. */
-const SCHEMA_VERSION = '2026-12-04-custody-location-v1';
+const SCHEMA_VERSION = '2026-12-04-return-session-whatsapp-barcode-v1';
 
 function pgSql(sql) {
   // ترجمة ? إلى $n خارج النصوص المفردة فقط، حتى لا تُفسد علامة استفهام داخل قيمة نصية.
@@ -41,7 +41,7 @@ const TABLES = [
   /* أماكن فعلية داخل المخزن: كود رف فريد يُطبع LOC-<code>؛ النوع يفرّق رف الفرز
      التلقائي عن رفوف الاستثناءات (مرتجعات/لاغي لكل راسل، مؤجل بتاريخ، مشاكل). */
   ['warehouse_locations', `id PK, code TEXT UNIQUE NOT NULL, name TEXT NOT NULL, kind TEXT DEFAULT 'general', merchant_id INTEGER REFERENCES merchants(id), area_id INTEGER REFERENCES areas(id), postpone_until TEXT DEFAULT '', active INTEGER DEFAULT 1, created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
-  ['orders', `id PK, code TEXT UNIQUE NOT NULL, merchant_id INTEGER REFERENCES merchants(id), customer_name TEXT DEFAULT '', phone TEXT DEFAULT '', address TEXT DEFAULT '', area_id INTEGER REFERENCES areas(id), cod_amount REAL DEFAULT 0, actual_collected_amount REAL DEFAULT 0, status TEXT DEFAULT 'new', multiplier REAL DEFAULT 1, extra_bearer TEXT DEFAULT 'sender', frozen_courier_fee_base REAL, frozen_company_profit_base REAL, frozen_courier_fee REAL, frozen_office_service REAL, frozen_company_profit REAL, current_trip_id INTEGER, current_trip_courier_id INTEGER, delivery_channel TEXT DEFAULT 'courier', is_exchange INTEGER DEFAULT 0, exchange_received INTEGER DEFAULT 0, warehouse_received INTEGER DEFAULT 0, postpone_count INTEGER DEFAULT 0, partial_desc TEXT DEFAULT '', partial_photo TEXT DEFAULT '', settled INTEGER DEFAULT 0, settled_in_trip_id INTEGER, settled_in_trip_courier_id INTEGER, statement_id INTEGER, custody_status TEXT DEFAULT 'awaiting_pickup', custody_since TEXT DEFAULT '', intake_batch_id INTEGER, received_at TEXT DEFAULT '', returned_at TEXT DEFAULT '', handover_id INTEGER, handed_to_sender_at TEXT DEFAULT '', external_ref TEXT DEFAULT '', notes TEXT DEFAULT '', status_reason_code TEXT DEFAULT '', status_reason_note TEXT DEFAULT '', status_reason_at TEXT DEFAULT '', status_reason_by TEXT DEFAULT '', order_photo_name TEXT DEFAULT '', incident_type TEXT DEFAULT '', incident_bearer TEXT DEFAULT '', incident_amount REAL DEFAULT 0, incident_note TEXT DEFAULT '', incident_by TEXT DEFAULT '', incident_at TEXT DEFAULT '', incident_trip_id INTEGER, incident_trip_courier_id INTEGER, incident_courier_user_id INTEGER, incident_ledger_id INTEGER, allow_open INTEGER DEFAULT 0, incident_scope TEXT DEFAULT '', return_snapshot TEXT DEFAULT '', pieces_count INTEGER DEFAULT 1, sender_order_ref TEXT DEFAULT '', phone2 TEXT DEFAULT '', content_desc TEXT DEFAULT '', labels_printed_at TEXT DEFAULT '', postpone_until TEXT DEFAULT '', prepaid INTEGER DEFAULT 0, needs_review INTEGER DEFAULT 0, warehouse_location_id INTEGER REFERENCES warehouse_locations(id), not_found INTEGER DEFAULT 0, not_found_at TEXT DEFAULT '', not_found_by TEXT DEFAULT '', last_scan_stage TEXT DEFAULT '', last_scan_at TEXT DEFAULT '', last_scan_by TEXT DEFAULT '', custody_conflict_courier_user_id INTEGER, custody_conflict_at TEXT DEFAULT '', custody_conflict_by TEXT DEFAULT '', custody_conflict_reason TEXT DEFAULT '', version INTEGER DEFAULT 1, created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP`],
+  ['orders', `id PK, code TEXT UNIQUE NOT NULL, merchant_id INTEGER REFERENCES merchants(id), customer_name TEXT DEFAULT '', phone TEXT DEFAULT '', address TEXT DEFAULT '', area_id INTEGER REFERENCES areas(id), cod_amount REAL DEFAULT 0, actual_collected_amount REAL DEFAULT 0, status TEXT DEFAULT 'new', multiplier REAL DEFAULT 1, extra_bearer TEXT DEFAULT 'sender', frozen_courier_fee_base REAL, frozen_company_profit_base REAL, frozen_courier_fee REAL, frozen_office_service REAL, frozen_company_profit REAL, current_trip_id INTEGER, current_trip_courier_id INTEGER, delivery_channel TEXT DEFAULT 'courier', is_exchange INTEGER DEFAULT 0, exchange_received INTEGER DEFAULT 0, warehouse_received INTEGER DEFAULT 0, postpone_count INTEGER DEFAULT 0, partial_desc TEXT DEFAULT '', partial_photo TEXT DEFAULT '', settled INTEGER DEFAULT 0, settled_in_trip_id INTEGER, settled_in_trip_courier_id INTEGER, statement_id INTEGER, custody_status TEXT DEFAULT 'awaiting_pickup', custody_since TEXT DEFAULT '', intake_batch_id INTEGER, received_at TEXT DEFAULT '', returned_at TEXT DEFAULT '', handover_id INTEGER, handed_to_sender_at TEXT DEFAULT '', external_ref TEXT DEFAULT '', sync_ref TEXT DEFAULT '', whatsapp_sender_notified_at TEXT DEFAULT '', whatsapp_sender_notified_by TEXT DEFAULT '', whatsapp_customer_notified_at TEXT DEFAULT '', whatsapp_customer_notified_by TEXT DEFAULT '', notes TEXT DEFAULT '', status_reason_code TEXT DEFAULT '', status_reason_note TEXT DEFAULT '', status_reason_at TEXT DEFAULT '', status_reason_by TEXT DEFAULT '', order_photo_name TEXT DEFAULT '', incident_type TEXT DEFAULT '', incident_bearer TEXT DEFAULT '', incident_amount REAL DEFAULT 0, incident_note TEXT DEFAULT '', incident_by TEXT DEFAULT '', incident_at TEXT DEFAULT '', incident_trip_id INTEGER, incident_trip_courier_id INTEGER, incident_courier_user_id INTEGER, incident_ledger_id INTEGER, allow_open INTEGER DEFAULT 0, incident_scope TEXT DEFAULT '', return_snapshot TEXT DEFAULT '', pieces_count INTEGER DEFAULT 1, sender_order_ref TEXT DEFAULT '', phone2 TEXT DEFAULT '', content_desc TEXT DEFAULT '', labels_printed_at TEXT DEFAULT '', postpone_until TEXT DEFAULT '', prepaid INTEGER DEFAULT 0, needs_review INTEGER DEFAULT 0, warehouse_location_id INTEGER REFERENCES warehouse_locations(id), not_found INTEGER DEFAULT 0, not_found_at TEXT DEFAULT '', not_found_by TEXT DEFAULT '', last_scan_stage TEXT DEFAULT '', last_scan_at TEXT DEFAULT '', last_scan_by TEXT DEFAULT '', custody_conflict_courier_user_id INTEGER, custody_conflict_at TEXT DEFAULT '', custody_conflict_by TEXT DEFAULT '', custody_conflict_reason TEXT DEFAULT '', version INTEGER DEFAULT 1, created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP`],
   ['intake_batches', `id PK, merchant_id INTEGER REFERENCES merchants(id), source_name TEXT DEFAULT '', expected_count INTEGER DEFAULT 0, created_by TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
   ['intake_receipts', `id PK, merchant_id INTEGER NOT NULL REFERENCES merchants(id), declared_count INTEGER DEFAULT 0, received_count INTEGER DEFAULT 0, shortage_count INTEGER DEFAULT 0, extra_count INTEGER DEFAULT 0, codes_json TEXT DEFAULT '[]', rejected_json TEXT DEFAULT '[]', created_by TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
   ['return_handovers', `id PK, merchant_id INTEGER NOT NULL REFERENCES merchants(id), order_count INTEGER DEFAULT 0, codes_json TEXT DEFAULT '[]', created_by TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
@@ -69,7 +69,7 @@ const TABLES = [
   ['parcel_shortages', `id PK, courier_user_id INTEGER NOT NULL REFERENCES users(id), trip_id INTEGER, trip_courier_id INTEGER, order_id INTEGER NOT NULL REFERENCES orders(id), order_code TEXT DEFAULT '', status TEXT DEFAULT 'open', recorded_by TEXT DEFAULT '', recorded_at TEXT DEFAULT CURRENT_TIMESTAMP, resolved_by TEXT DEFAULT '', resolved_at TEXT DEFAULT '', resolution TEXT DEFAULT '', UNIQUE(trip_courier_id, order_id)`],
   /* نقل عهدة بين مناديب بالمسح: المستلم يمسح الطرد فيُنشأ طلب، والمسلِّم يوافق؛
      قبل الموافقة يبقى الطرد على اسم المسلِّم ومسؤوليته كاملة. */
-  ['custody_transfer_requests', `id PK, order_id INTEGER NOT NULL REFERENCES orders(id), from_courier_user_id INTEGER NOT NULL, to_courier_user_id INTEGER NOT NULL, from_trip_courier_id INTEGER, to_trip_courier_id INTEGER, status TEXT DEFAULT 'pending', requested_by TEXT DEFAULT '', requested_at TEXT DEFAULT CURRENT_TIMESTAMP, decided_by TEXT DEFAULT '', decided_at TEXT DEFAULT '', note TEXT DEFAULT ''`]
+  ['custody_transfer_requests', `id PK, order_id INTEGER NOT NULL REFERENCES orders(id), from_courier_user_id INTEGER NOT NULL, to_courier_user_id INTEGER NOT NULL, from_trip_courier_id INTEGER, to_trip_courier_id INTEGER, status TEXT DEFAULT 'pending', requested_by TEXT DEFAULT '', requested_at TEXT DEFAULT CURRENT_TIMESTAMP, decided_by TEXT DEFAULT '', decided_at TEXT DEFAULT '', approval_type TEXT DEFAULT '', decision_reason TEXT DEFAULT '', note TEXT DEFAULT ''`]
 ];
 
 /* فهارس المسارات اليومية: قوائم الشحنات المفلترة، تقفيلة الرحلة، الكشوف، اليومية، وسجل الحركات.
@@ -124,7 +124,13 @@ const INDEXES = [
   'CREATE INDEX IF NOT EXISTS idx_parcel_shortages_courier ON parcel_shortages(courier_user_id, status)',
   'CREATE INDEX IF NOT EXISTS idx_parcel_shortages_order ON parcel_shortages(order_id, status)',
   'CREATE INDEX IF NOT EXISTS idx_transfer_requests_status ON custody_transfer_requests(status, from_courier_user_id, to_courier_user_id)',
-  'CREATE INDEX IF NOT EXISTS idx_transfer_requests_order ON custody_transfer_requests(order_id, status)'
+  'CREATE INDEX IF NOT EXISTS idx_transfer_requests_order ON custody_transfer_requests(order_id, status)',
+  /* طلب نقل معلق واحد فقط لكل شحنة على مستوى قاعدة البيانات: مسحان متزامنان
+     من مندوبين لا يخلقان طلبين معلقين؛ الثاني يُرفض بقيد فريد. */
+  "CREATE UNIQUE INDEX IF NOT EXISTS idx_transfer_requests_one_pending ON custody_transfer_requests(order_id) WHERE status='pending'",
+  /* باركود الشركة الخارجي فريد داخل الشركة؛ الفراغ مسموح لشحنات بلا ملصق. */
+  "CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_external_ref_unique ON orders(external_ref) WHERE external_ref IS NOT NULL AND external_ref<>''",
+  'CREATE INDEX IF NOT EXISTS idx_orders_sync_ref ON orders(sync_ref)'
 ];
 
 /* فهارس بحث نصي لحجم آلاف الشحنات يوميًا:
@@ -405,6 +411,28 @@ const ORDER_CUSTODY_LOCATION_COLUMNS = [
   ['custody_conflict_by', "TEXT DEFAULT ''"],
   ['custody_conflict_reason', "TEXT DEFAULT ''"]
 ];
+/* جولة جلسة الرجوع وواتساب والباركود الخارجي:
+   - external_ref أصبح باركود الشركة الخارجي وحده؛ مرجع المزامنة الهجينة القديم
+     (ord-<id>) ينتقل إلى sync_ref حتى لا يتصادم مع ملصقات الشركة.
+   - إبلاغ الراسل/العميل بواتساب يُختم على الشحنة (من ومتى).
+   - اعتماد المكتب لنقل معلق يُميَّز عن موافقة المسلِّم بنوع وسبب. */
+const ORDER_RETURN_WHATSAPP_BARCODE_COLUMNS = [
+  ['sync_ref', "TEXT DEFAULT ''"],
+  ['whatsapp_sender_notified_at', "TEXT DEFAULT ''"],
+  ['whatsapp_sender_notified_by', "TEXT DEFAULT ''"],
+  ['whatsapp_customer_notified_at', "TEXT DEFAULT ''"],
+  ['whatsapp_customer_notified_by', "TEXT DEFAULT ''"]
+];
+const TRANSFER_OFFICE_APPROVAL_COLUMNS = [
+  ['approval_type', "TEXT DEFAULT ''"],
+  ['decision_reason', "TEXT DEFAULT ''"]
+];
+const RETURN_WHATSAPP_BARCODE_BACKFILL_SQL = [
+  "UPDATE orders SET sync_ref=external_ref WHERE COALESCE(sync_ref,'')='' AND external_ref LIKE 'ord-%'",
+  "UPDATE orders SET external_ref='' WHERE COALESCE(sync_ref,'')<>'' AND external_ref=sync_ref AND external_ref LIKE 'ord-%'",
+  "UPDATE orders SET external_ref='' WHERE COALESCE(external_ref,'')<>'' AND id NOT IN (SELECT MIN(id) FROM orders WHERE COALESCE(external_ref,'')<>'' GROUP BY external_ref)",
+  "UPDATE custody_transfer_requests SET status='rejected', decided_by='النظام', note='أُلغي تلقائيًا لوجود طلب نقل معلق أسبق لنفس الشحنة' WHERE status='pending' AND id NOT IN (SELECT MIN(id) FROM custody_transfer_requests WHERE status='pending' GROUP BY order_id)"
+];
 const CUSTODY_LOCATION_BACKFILL_SQL = [
   'UPDATE orders SET warehouse_location_id=NULL WHERE custody_status IN (\'with_courier\',\'closed\',\'awaiting_pickup\') AND custody_conflict_courier_user_id IS NULL',
   'UPDATE orders SET not_found=0 WHERE not_found IS NULL',
@@ -503,6 +531,9 @@ async function migratePg(query) {
   for (const [col, def] of ORDER_CUSTODY_LOCATION_COLUMNS) await q('ALTER TABLE orders ADD COLUMN IF NOT EXISTS ' + col + ' ' + def);
   await q(`CREATE TABLE IF NOT EXISTS parcel_shortages(id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, courier_user_id INTEGER NOT NULL REFERENCES users(id), trip_id INTEGER, trip_courier_id INTEGER, order_id INTEGER NOT NULL REFERENCES orders(id), order_code TEXT DEFAULT '', status TEXT DEFAULT 'open', recorded_by TEXT DEFAULT '', recorded_at TEXT DEFAULT CURRENT_TIMESTAMP, resolved_by TEXT DEFAULT '', resolved_at TEXT DEFAULT '', resolution TEXT DEFAULT '', UNIQUE(trip_courier_id, order_id))`);
   await q(`CREATE TABLE IF NOT EXISTS custody_transfer_requests(id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, order_id INTEGER NOT NULL REFERENCES orders(id), from_courier_user_id INTEGER NOT NULL, to_courier_user_id INTEGER NOT NULL, from_trip_courier_id INTEGER, to_trip_courier_id INTEGER, status TEXT DEFAULT 'pending', requested_by TEXT DEFAULT '', requested_at TEXT DEFAULT CURRENT_TIMESTAMP, decided_by TEXT DEFAULT '', decided_at TEXT DEFAULT '', note TEXT DEFAULT '')`);
+  for (const [col, def] of ORDER_RETURN_WHATSAPP_BARCODE_COLUMNS) await q('ALTER TABLE orders ADD COLUMN IF NOT EXISTS ' + col + ' ' + def);
+  for (const [col, def] of TRANSFER_OFFICE_APPROVAL_COLUMNS) await q('ALTER TABLE custody_transfer_requests ADD COLUMN IF NOT EXISTS ' + col + ' ' + def);
+  for (const sql of RETURN_WHATSAPP_BARCODE_BACKFILL_SQL) await q(sql);
   for (const sql of CUSTODY_LOCATION_BACKFILL_SQL) await q(sql);
   for (const sql of COURIER_WAYBILL_BACKFILL_SQL) await q(sql);
   for (const sql of CLAUDE2_BACKFILL_SQL) await q(sql);
@@ -555,6 +586,9 @@ function migrateSqlite() {
   sqliteAddColumns('orders', ORDER_CUSTODY_LOCATION_COLUMNS);
   sqlite.exec(`CREATE TABLE IF NOT EXISTS parcel_shortages(id INTEGER PRIMARY KEY AUTOINCREMENT, courier_user_id INTEGER NOT NULL REFERENCES users(id), trip_id INTEGER, trip_courier_id INTEGER, order_id INTEGER NOT NULL REFERENCES orders(id), order_code TEXT DEFAULT '', status TEXT DEFAULT 'open', recorded_by TEXT DEFAULT '', recorded_at TEXT DEFAULT CURRENT_TIMESTAMP, resolved_by TEXT DEFAULT '', resolved_at TEXT DEFAULT '', resolution TEXT DEFAULT '', UNIQUE(trip_courier_id, order_id))`);
   sqlite.exec(`CREATE TABLE IF NOT EXISTS custody_transfer_requests(id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL REFERENCES orders(id), from_courier_user_id INTEGER NOT NULL, to_courier_user_id INTEGER NOT NULL, from_trip_courier_id INTEGER, to_trip_courier_id INTEGER, status TEXT DEFAULT 'pending', requested_by TEXT DEFAULT '', requested_at TEXT DEFAULT CURRENT_TIMESTAMP, decided_by TEXT DEFAULT '', decided_at TEXT DEFAULT '', note TEXT DEFAULT '')`);
+  sqliteAddColumns('orders', ORDER_RETURN_WHATSAPP_BARCODE_COLUMNS);
+  sqliteAddColumns('custody_transfer_requests', TRANSFER_OFFICE_APPROVAL_COLUMNS);
+  for (const sql of RETURN_WHATSAPP_BARCODE_BACKFILL_SQL) sqlite.exec(sql);
   for (const sql of CUSTODY_LOCATION_BACKFILL_SQL) sqlite.exec(sql);
   for (const sql of COURIER_WAYBILL_BACKFILL_SQL) sqlite.exec(sql);
   for (const sql of CLAUDE2_BACKFILL_SQL) sqlite.exec(sql);
