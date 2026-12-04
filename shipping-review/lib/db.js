@@ -17,7 +17,7 @@ let sqlite = null;
 let pool = null;
 let initPromise = null;
 /* عند تغيير الجداول أو الفهارس أو الترحيلات يجب رفع هذه النسخة حتى تُعاد التهيئة مرة واحدة. */
-const SCHEMA_VERSION = '2026-12-04-claude-round2-v1';
+const SCHEMA_VERSION = '2026-12-04-claude-round3-v1';
 
 function pgSql(sql) {
   // ترجمة ? إلى $n خارج النصوص المفردة فقط، حتى لا تُفسد علامة استفهام داخل قيمة نصية.
@@ -35,7 +35,7 @@ const TABLES = [
   ['users', `id PK, username TEXT UNIQUE NOT NULL, phone TEXT DEFAULT '', name TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('manager','office','followup','courier','warehouse')), password_hash TEXT NOT NULL, active INTEGER DEFAULT 1, created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
   ['sessions', `token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), expires_at TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
   ['login_attempts', `ip TEXT PRIMARY KEY, failures INTEGER DEFAULT 0, window_started_at TEXT DEFAULT '', blocked_until TEXT DEFAULT '', updated_at TEXT DEFAULT CURRENT_TIMESTAMP`],
-  ['merchants', `id PK, name TEXT NOT NULL, phone TEXT DEFAULT '', opening_balance REAL DEFAULT 0, display_name TEXT DEFAULT '', hide_sender_name INTEGER DEFAULT 0, return_charge_mode TEXT DEFAULT 'inherit', max_attempts INTEGER, created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
+  ['merchants', `id PK, name TEXT NOT NULL, phone TEXT DEFAULT '', opening_balance REAL DEFAULT 0, display_name TEXT DEFAULT '', hide_sender_name INTEGER DEFAULT 0, return_charge_mode TEXT DEFAULT 'inherit', max_attempts INTEGER, compensation_cap REAL, created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
   ['areas', `id PK, name TEXT NOT NULL, courier_fee_base REAL DEFAULT 0, company_profit_base REAL DEFAULT 0, default_cod_amount REAL DEFAULT 0, sort_code TEXT DEFAULT '', governorate TEXT DEFAULT ''`],
   ['merchant_area_prices', `id PK, merchant_id INTEGER NOT NULL REFERENCES merchants(id), area_id INTEGER NOT NULL REFERENCES areas(id), office_service REAL NOT NULL, courier_fee REAL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(merchant_id, area_id)`],
   ['orders', `id PK, code TEXT UNIQUE NOT NULL, merchant_id INTEGER REFERENCES merchants(id), customer_name TEXT DEFAULT '', phone TEXT DEFAULT '', address TEXT DEFAULT '', area_id INTEGER REFERENCES areas(id), cod_amount REAL DEFAULT 0, actual_collected_amount REAL DEFAULT 0, status TEXT DEFAULT 'new', multiplier REAL DEFAULT 1, extra_bearer TEXT DEFAULT 'sender', frozen_courier_fee_base REAL, frozen_company_profit_base REAL, frozen_courier_fee REAL, frozen_office_service REAL, frozen_company_profit REAL, current_trip_id INTEGER, current_trip_courier_id INTEGER, delivery_channel TEXT DEFAULT 'courier', is_exchange INTEGER DEFAULT 0, exchange_received INTEGER DEFAULT 0, warehouse_received INTEGER DEFAULT 0, postpone_count INTEGER DEFAULT 0, partial_desc TEXT DEFAULT '', partial_photo TEXT DEFAULT '', settled INTEGER DEFAULT 0, settled_in_trip_id INTEGER, settled_in_trip_courier_id INTEGER, statement_id INTEGER, custody_status TEXT DEFAULT 'awaiting_pickup', custody_since TEXT DEFAULT '', intake_batch_id INTEGER, received_at TEXT DEFAULT '', returned_at TEXT DEFAULT '', handover_id INTEGER, handed_to_sender_at TEXT DEFAULT '', external_ref TEXT DEFAULT '', notes TEXT DEFAULT '', status_reason_code TEXT DEFAULT '', status_reason_note TEXT DEFAULT '', status_reason_at TEXT DEFAULT '', status_reason_by TEXT DEFAULT '', order_photo_name TEXT DEFAULT '', incident_type TEXT DEFAULT '', incident_bearer TEXT DEFAULT '', incident_amount REAL DEFAULT 0, incident_note TEXT DEFAULT '', incident_by TEXT DEFAULT '', incident_at TEXT DEFAULT '', incident_trip_id INTEGER, incident_trip_courier_id INTEGER, incident_courier_user_id INTEGER, incident_ledger_id INTEGER, allow_open INTEGER DEFAULT 0, incident_scope TEXT DEFAULT '', return_snapshot TEXT DEFAULT '', pieces_count INTEGER DEFAULT 1, sender_order_ref TEXT DEFAULT '', phone2 TEXT DEFAULT '', content_desc TEXT DEFAULT '', labels_printed_at TEXT DEFAULT '', postpone_until TEXT DEFAULT '', prepaid INTEGER DEFAULT 0, needs_review INTEGER DEFAULT 0, version INTEGER DEFAULT 1, created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP`],
@@ -57,7 +57,10 @@ const TABLES = [
   ['sync_exceptions', `id PK, event_id TEXT NOT NULL, user_id INTEGER NOT NULL, action TEXT NOT NULL, order_id INTEGER, trip_id INTEGER, trip_courier_id INTEGER, reason TEXT NOT NULL, payload_json TEXT DEFAULT '', status TEXT DEFAULT 'open', resolution TEXT DEFAULT '', resolved_by TEXT DEFAULT '', resolved_at TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
   ['sync_conflicts', `id PK, client_op_id TEXT NOT NULL, user_id INTEGER NOT NULL, kind TEXT NOT NULL, reason TEXT NOT NULL, payload_json TEXT DEFAULT '', status TEXT DEFAULT 'open', created_at TEXT DEFAULT CURRENT_TIMESTAMP`],
   ['sync_photos', `id PK, user_id INTEGER NOT NULL, client_photo_id TEXT NOT NULL, photo_name TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(user_id, client_photo_id)`],
-  ['idempotency_keys', `id PK, scope TEXT NOT NULL, idem_key TEXT NOT NULL, user_id INTEGER, request_hash TEXT DEFAULT '', response_json TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(scope, idem_key)`]
+  ['idempotency_keys', `id PK, scope TEXT NOT NULL, idem_key TEXT NOT NULL, user_id INTEGER, request_hash TEXT DEFAULT '', response_json TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(scope, idem_key)`],
+  /* تتبع قطع الشحنة متعددة القطع: مسح كل قطعة في كل مرحلة عهدة (استلام أول/رجوع/إسناد).
+     الشحنة لا تتقدم مرحلة إلا بعد اكتمال مسح كل قطعها. */
+  ['piece_scans', `id PK, order_id INTEGER NOT NULL REFERENCES orders(id), piece_index INTEGER NOT NULL, stage TEXT NOT NULL, user_id INTEGER, created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(order_id, piece_index, stage)`]
 ];
 
 /* فهارس المسارات اليومية: قوائم الشحنات المفلترة، تقفيلة الرحلة، الكشوف، اليومية، وسجل الحركات.
@@ -103,7 +106,8 @@ const INDEXES = [
   'CREATE INDEX IF NOT EXISTS idx_intake_receipts_merchant ON intake_receipts(merchant_id, created_at)',
   'CREATE INDEX IF NOT EXISTS idx_orders_incident ON orders(incident_type, incident_bearer)',
   'CREATE INDEX IF NOT EXISTS idx_orders_reason ON orders(status_reason_code)',
-  'CREATE INDEX IF NOT EXISTS idx_merchant_area_prices ON merchant_area_prices(merchant_id, area_id)'
+  'CREATE INDEX IF NOT EXISTS idx_merchant_area_prices ON merchant_area_prices(merchant_id, area_id)',
+  'CREATE INDEX IF NOT EXISTS idx_piece_scans_order_stage ON piece_scans(order_id, stage)'
 ];
 
 /* فهارس بحث نصي لحجم آلاف الشحنات يوميًا:
@@ -359,6 +363,16 @@ const CLAUDE2_BACKFILL_SQL = [
   "UPDATE orders SET needs_review=0 WHERE needs_review IS NULL",
   "UPDATE areas SET governorate='' WHERE governorate IS NULL"
 ];
+/* جولة Claude الثالثة: سقف تعويض اختياري لكل راسل، وتتبع قطع فعلي.
+   الشحنات القائمة التي تجاوزت الاستلام قبل التتبع تُعبَّأ قطعها كمستلمة حتى لا تتعطل. */
+const MERCHANT_CLAUDE3_COLUMNS = [
+  ['compensation_cap', 'REAL']
+];
+const PIECE_INDEX_UNION = Array.from({ length: 50 }, (_, i) => 'SELECT ' + (i + 1) + ' AS i').join(' UNION ');
+const PIECE_BACKFILL_SQL = [
+  "INSERT INTO piece_scans(order_id,piece_index,stage) SELECT o.id, p.i, 'intake' FROM orders o JOIN (" + PIECE_INDEX_UNION + ") p ON p.i<=COALESCE(o.pieces_count,1) WHERE o.custody_status<>'awaiting_pickup' ON CONFLICT DO NOTHING",
+  "INSERT INTO piece_scans(order_id,piece_index,stage) SELECT o.id, p.i, 'assign' FROM orders o JOIN (" + PIECE_INDEX_UNION + ") p ON p.i<=COALESCE(o.pieces_count,1) WHERE o.custody_status='with_courier' OR o.current_trip_courier_id IS NOT NULL ON CONFLICT DO NOTHING"
+];
 
 async function migrateAggregatePg(q) {
   await q(`CREATE TABLE IF NOT EXISTS trip_couriers(id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, trip_id INTEGER NOT NULL REFERENCES trips(id), courier_user_id INTEGER NOT NULL REFERENCES users(id), status TEXT DEFAULT 'active', close_requested_by TEXT DEFAULT '', close_requested_at TEXT DEFAULT '', closed_by TEXT DEFAULT '', closed_at TEXT DEFAULT '', cash_received DOUBLE PRECISION, cash_shortage DOUBLE PRECISION DEFAULT 0, expected_cash DOUBLE PRECISION, courier_net_fee DOUBLE PRECISION, edited_after_close INTEGER DEFAULT 0, edit_count INTEGER DEFAULT 0, last_edited_by TEXT DEFAULT '', last_edited_at TEXT DEFAULT '', last_edit_reason TEXT DEFAULT '', treasury_diff_total DOUBLE PRECISION DEFAULT 0, version INTEGER DEFAULT 1, external_ref TEXT DEFAULT '', locked_at TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(trip_id, courier_user_id))`);
@@ -446,6 +460,8 @@ async function migratePg(query) {
   for (const [col, def] of ORDER_CLAUDE2_COLUMNS) await q('ALTER TABLE orders ADD COLUMN IF NOT EXISTS ' + col + ' ' + def);
   for (const [col, def] of AREA_CLAUDE2_COLUMNS) await q('ALTER TABLE areas ADD COLUMN IF NOT EXISTS ' + col + ' ' + def);
   await q("ALTER TABLE merchant_statements ADD COLUMN IF NOT EXISTS doc_no TEXT DEFAULT ''");
+  for (const [col, def] of MERCHANT_CLAUDE3_COLUMNS) await q('ALTER TABLE merchants ADD COLUMN IF NOT EXISTS ' + col + ' ' + def.replace('REAL', 'DOUBLE PRECISION'));
+  await q('CREATE TABLE IF NOT EXISTS piece_scans(id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, order_id INTEGER NOT NULL REFERENCES orders(id), piece_index INTEGER NOT NULL, stage TEXT NOT NULL, user_id INTEGER, created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(order_id, piece_index, stage))');
   for (const sql of COURIER_WAYBILL_BACKFILL_SQL) await q(sql);
   for (const sql of CLAUDE2_BACKFILL_SQL) await q(sql);
   await q("UPDATE areas SET sort_code='A-' || LPAD(id::text, 2, '0') WHERE COALESCE(sort_code,'')=''");
@@ -463,6 +479,8 @@ async function migratePg(query) {
   await migrateAggregatePg(q);
   await q(CUSTODY_BACKFILL_SQL);
   await q(CUSTODY_SPLIT_SQL);
+  /* تعبئة القطع بعد هجرة الرحلات المجمعة والعهدة حتى توجد current_trip_courier_id في القواعد القديمة. */
+  for (const sql of PIECE_BACKFILL_SQL) await q(sql);
   const checks = await q("SELECT conname, pg_get_constraintdef(oid) def FROM pg_constraint WHERE conrelid='users'::regclass AND contype='c'");
   const roleChecks = checks.rows.filter(r => /role/.test(r.def));
   if (!roleChecks.some(r => /warehouse/.test(r.def))) {
@@ -489,6 +507,8 @@ function migrateSqlite() {
   sqliteAddColumns('orders', ORDER_CLAUDE2_COLUMNS);
   sqliteAddColumns('areas', AREA_CLAUDE2_COLUMNS);
   sqliteAddColumns('merchant_statements', [['doc_no', "TEXT DEFAULT ''"]]);
+  sqliteAddColumns('merchants', MERCHANT_CLAUDE3_COLUMNS);
+  sqlite.exec('CREATE TABLE IF NOT EXISTS piece_scans(id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL REFERENCES orders(id), piece_index INTEGER NOT NULL, stage TEXT NOT NULL, user_id INTEGER, created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(order_id, piece_index, stage))');
   for (const sql of COURIER_WAYBILL_BACKFILL_SQL) sqlite.exec(sql);
   for (const sql of CLAUDE2_BACKFILL_SQL) sqlite.exec(sql);
   sqlite.exec("UPDATE areas SET sort_code='A-' || printf('%02d', id) WHERE COALESCE(sort_code,'')=''");
@@ -498,6 +518,8 @@ function migrateSqlite() {
   migrateAggregateSqlite();
   sqlite.exec(CUSTODY_BACKFILL_SQL);
   sqlite.exec(CUSTODY_SPLIT_SQL);
+  /* تعبئة القطع بعد هجرة الرحلات المجمعة والعهدة حتى توجد current_trip_courier_id في القواعد القديمة. */
+  for (const sql of PIECE_BACKFILL_SQL) sqlite.exec(sql);
   const usersSql = (sqlite.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='users'").get() || {}).sql || '';
   if (!usersSql.includes('warehouse')) {
     // SQLite لا يعدّل CHECK في مكانه؛ يُعاد بناء جدول users مع إيقاف FK مؤقتًا (sessions تشير إليه).

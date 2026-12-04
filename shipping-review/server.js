@@ -1115,6 +1115,39 @@ async function ordersByScannedCodes(codes) {
   }
   return map;
 }
+/* تتبع القطع: كل قطعة تُمسح في مرحلتها (intake استلام أول، return رجوع، assign إسناد).
+   الكود الأساسي لشحنة متعددة القطع لا يكفي؛ المسح يكون code-i لكل قطعة. */
+function piecesTotalOf(o) { return Math.max(1, Number(o && o.pieces_count) || 1); }
+function scannedPieceIndex(code, order) {
+  if (!order) return null;
+  const c = String(code || '').trim();
+  if (c === order.code) return piecesTotalOf(order) > 1 ? null : 1;
+  const m = c.match(/^(.*)-(\d+)$/);
+  if (!m || m[1] !== order.code) return null;
+  const idx = Number(m[2]);
+  return idx >= 1 && idx <= piecesTotalOf(order) ? idx : null;
+}
+async function pieceScanCount(orderId, stage) {
+  const r = await DB.get('SELECT COUNT(*) c FROM piece_scans WHERE order_id=? AND stage=?', [orderId, stage]);
+  return Number(r && r.c) || 0;
+}
+async function recordPieceScans(order, stage, indexes, userId) {
+  const total = piecesTotalOf(order);
+  for (const idx of [...new Set((indexes || []).map(Number))]) {
+    if (idx >= 1 && idx <= total) await DB.run('INSERT INTO piece_scans(order_id,piece_index,stage,user_id) VALUES(?,?,?,?) ON CONFLICT DO NOTHING', [order.id, idx, stage, userId || null]);
+  }
+  const count = await pieceScanCount(order.id, stage);
+  return { count, total, complete: count >= total };
+}
+async function recordAllPieceScans(order, stage, userId) {
+  return recordPieceScans(order, stage, Array.from({ length: piecesTotalOf(order) }, (_, i) => i + 1), userId);
+}
+async function clearPieceScans(orderId, stages) {
+  await DB.run('DELETE FROM piece_scans WHERE order_id=? AND stage IN (' + placeholders(stages.length) + ')', [orderId, ...stages]);
+}
+function pieceProgressMessage(progress) {
+  return 'اتستلم ' + progress.count + '/' + progress.total + ' — ناقص قطعة؛ الشحنة لم تكتمل بعد.';
+}
 /* سبب رفض إسناد شحنة واحدة؛ null يعني قابلة للإسناد.
    الإسناد من المخزن فقط: جاهزة للتوزيع أو مؤجلة بالمخزن لإعادة التوزيع. */
 function assignRejection(o, hasActiveLink) {
@@ -1159,9 +1192,20 @@ async function assignOrdersBatch(tid, orderIds, courierUserId) {
   }
   const toAssign = [];
   const rejected = [];
+  /* الإسناد الجماعي للشحنات كاملة القطع المستلمة فقط: عدّ مسح الاستلام/الرجوع يجب أن يكتمل. */
+  const pieceReceived = new Map();
+  const multiIds = ids.filter(oid => byId.get(oid) && piecesTotalOf(byId.get(oid)) > 1);
+  for (let i = 0; i < multiIds.length; i += 400) {
+    const chunk = multiIds.slice(i, i + 400);
+    (await DB.all("SELECT order_id, COUNT(DISTINCT piece_index) c FROM piece_scans WHERE stage IN ('intake','return') AND order_id IN (" + placeholders(chunk.length) + ') GROUP BY order_id', chunk))
+      .forEach(r => pieceReceived.set(r.order_id, Number(r.c) || 0));
+  }
   for (const oid of ids) {
     const o = byId.get(oid);
-    const reason = assignRejection(o, active.has(oid));
+    let reason = assignRejection(o, active.has(oid));
+    if (!reason && o && piecesTotalOf(o) > 1 && (pieceReceived.get(oid) || 0) < piecesTotalOf(o)) {
+      reason = 'قطع الشحنة ناقصة الاستلام بالمخزن (' + (pieceReceived.get(oid) || 0) + '/' + piecesTotalOf(o) + ')؛ امسح كل قطعة أولًا.';
+    }
     if (reason) rejected.push({ id: oid, code: o ? o.code : '', reason });
     else toAssign.push(oid);
   }
@@ -1170,6 +1214,8 @@ async function assignOrdersBatch(tid, orderIds, courierUserId) {
     for (let i = 0; i < toAssign.length; i += 400) {
       const chunk = toAssign.slice(i, i + 400);
       await DB.run("UPDATE orders SET status='withCourier', warehouse_received=0, custody_status='with_courier', custody_since=?, current_trip_id=?, current_trip_courier_id=?, version=version+1, updated_at=CURRENT_TIMESTAMP WHERE id IN (" + placeholders(chunk.length) + ") AND settled=0", [custodySqlStamp(), tid, section.id, ...chunk]);
+      /* دورة عهدة جديدة: مسح الرجوع والإسناد القادمان يبدآن من الصفر بعد الإسناد. */
+      await DB.run("DELETE FROM piece_scans WHERE stage IN ('intake','return','assign') AND order_id IN (" + placeholders(chunk.length) + ')', chunk);
     }
   }
   return { assigned: toAssign.length, trip_courier_id: section.id, courier_user_id: section.courier_user_id, rejected };
@@ -1193,6 +1239,9 @@ async function unassignOrdersBatch(tid, orderIds, body) {
     if (o.settled || o.statement_id) { rejected.push({ id: oid, code: o.code, reason: 'الشحنة مُسوّاة ماليًا ولا تُسحب.' }); continue; }
     if (o.status !== 'withCourier') { rejected.push({ id: oid, code: o.code, reason: 'الشحنة نفّذت حركة بالفعل (' + o.status + ') ولا تُسحب؛ أكمل دورة القسم والتقفيلة.' }); continue; }
     const backToPostponed = Number(o.postpone_count) > 0;
+    /* السحب يعيد الطرد للمخزن كاملًا: قطع الاستلام مكتملة، ومسح الإسناد يبدأ من جديد. */
+    await recordAllPieceScans(o, 'intake', null);
+    await clearPieceScans(oid, ['assign']);
     await DB.run('DELETE FROM trip_orders WHERE id=?', [link.id]);
     await DB.run('UPDATE orders SET status=?, custody_status=?, custody_since=?, current_trip_id=NULL, current_trip_courier_id=NULL, version=version+1, updated_at=CURRENT_TIMESTAMP WHERE id=?',
       [backToPostponed ? 'postponed' : 'new', backToPostponed ? 'warehouse_postponed' : 'warehouse_ready', custodySqlStamp(), oid]);
@@ -1393,6 +1442,9 @@ async function applyOfficeWarehouse(user, payload) {
   const sectionInfo = (await warehouseSectionStatuses([oid])).get(oid);
   if (!isWarehousePending(raw, sectionInfo && sectionInfo.section_status)) return { status: 'applied', result: { order_id: oid, duplicate: true } };
   if (raw.status === 'withCourier' || raw.status === 'new') return { status: 'conflict', reason: 'سجّل حالة الشحنة أولًا قبل تأكيد استلامها بالمخزن.' };
+  /* حدث مزامنة على مستوى الشحنة: يُسجل استلام كل القطع حتى لا تتعطل دورة العهدة. */
+  await recordAllPieceScans(raw, 'return', user.id);
+  await clearPieceScans(oid, ['assign']);
   await DB.run('UPDATE orders SET warehouse_received=1, exchange_received=CASE WHEN ? THEN 1 ELSE exchange_received END, custody_status=?, custody_since=?, returned_at=?, version=version+1, updated_at=CURRENT_TIMESTAMP WHERE id=?', [payload.exchange || (raw.is_exchange && ['delivered', 'partial'].includes(raw.status)) ? 1 : 0, returnedCustodyFor(raw), custodySqlStamp(), custodySqlStamp(), oid]);
   await audit(user, 'sync.warehouse_receive', 'order', oid, null, { exchange: !!payload.exchange });
   return { status: 'applied', result: { order_id: oid } };
@@ -1946,8 +1998,10 @@ async function api(req, res, url) {
         trips_awaiting_close: Number(tripsAwaiting.c),
         trip_couriers_awaiting_close: Number(tripsAwaiting.c),
         trips_active: Number(tripsActive.c),
+        couriers_out: Number((await DB.get("SELECT COUNT(DISTINCT courier_user_id) c FROM trip_couriers WHERE status IN ('active','awaiting_close')")).c),
         pending_custody_sections: Number(pendingCustody.c),
         evasion_pending: Number(evasionPending.c),
+        needs_review: Number((await DB.get('SELECT COUNT(*) c FROM orders WHERE needs_review=1')).c),
         warehouse_pending: Number(warehousePending.c),
         sync_exceptions_open: Number(exceptionsOpen.c),
         intake_shortages: alerts.intake_shortages
@@ -2130,14 +2184,23 @@ async function api(req, res, url) {
     const courierId = Number(b.courier_user_id || 0);
     const code = String(b.code || '').trim();
     if (!courierId) return err(res, 400, 'اختر المندوب أولًا.');
+    /* لا إسناد بلا جلسة نشطة: الجلسة تبدأ بمسح كود المندوب أو اختياره قصدًا من القائمة. */
+    if (Number(b.session_courier_user_id || 0) !== courierId) return err(res, 400, 'لا جلسة إسناد نشطة؛ امسح كود المندوب أو اختره من القائمة لبدء جلسة أولًا.');
     if (!code) return err(res, 400, 'امسح أو اكتب كود الشحنة.');
     const courier = await DB.get("SELECT id FROM users WHERE id=? AND role='courier' AND active=1", [courierId]);
     if (!courier) return err(res, 400, 'مندوب غير صالح أو معطّل.');
     const order = await findOrderByScannedCode(code);
     if (!order) return err(res, 404, 'لا شحنة بهذا الكود: ' + code);
+    const pieceIndex = scannedPieceIndex(code, order);
+    if (pieceIndex == null) return err(res, 400, 'الشحنة ' + order.code + ' متعددة القطع؛ امسح كل قطعة على حدة (' + order.code + '-1 … ' + order.code + '-' + piecesTotalOf(order) + ').');
     const link = await activeTripLink(order.id);
     const rejection = assignRejection(order, !!link);
     if (rejection) return err(res, 400, rejection);
+    /* عدّ القطع: الشحنة لا تُسند ولا تصبح بعهدة المندوب إلا بعد مسح كل قطعها. */
+    const progress = await recordPieceScans(order, 'assign', [pieceIndex], user.id);
+    if (!progress.complete) {
+      return send(res, 200, { ok: true, partial: true, code, base_code: order.code, piece_index: pieceIndex, scanned: progress.count, total: progress.total, message: 'اتمسح ' + progress.count + '/' + progress.total + ' — ناقص قطعة؛ لم تُسند الشحنة بعد.' });
+    }
     const today = cairoDayBounds().date;
     let trip = await DB.get("SELECT * FROM trips WHERE trip_date=? AND status='active' ORDER BY id DESC LIMIT 1", [today]);
     let createdTrip = false;
@@ -2280,17 +2343,35 @@ async function api(req, res, url) {
     const postponedIds = [];
     const finalIds = [];
     const seenKeys = new Set();
-    const classify = (key, o) => {
+    /* عدّ القطع: الشحنة لا تصبح جاهزة/مستلمة إلا بعد مسح كل قطعها؛
+       الكود الأساسي لشحنة متعددة القطع مرفوض ويُطلب مسح كل قطعة. */
+    const pieceIndexesByOrder = new Map();
+    const classify = async (key, o, pieceIndex, viaId) => {
       if (!o) { results.push({ key, result: 'error', message: 'كود غير موجود في النظام.' }); return; }
       if (o.settled && o.custody_status === 'closed') { results.push({ key, code: o.code, result: 'error', message: 'الشحنة مقفولة ومُسوّاة.' }); return; }
+      if (!viaId && pieceIndex == null) { results.push({ key, code: o.code, result: 'error', message: 'الشحنة متعددة القطع؛ امسح كل قطعة على حدة (' + o.code + '-1 … ' + o.code + '-' + piecesTotalOf(o) + ').' }); return; }
       const isIntake = o.custody_status === 'awaiting_pickup';
       const sectionInfo = sectionByOrder.get(Number(o.id));
       const isReturn = isWarehousePending(o, sectionInfo && sectionInfo.section_status);
-      if ((mode === 'intake' || mode === 'auto') && isIntake) { intakeIds.push(o.id); results.push({ key, code: o.code, result: 'received_intake', message: 'استُلمت من الراسل وأصبحت جاهزة للتوزيع.' }); return; }
+      const stage = isIntake ? 'intake' : 'return';
+      const completePieces = async () => {
+        /* الاستلام بالمعرّف لا يخترع مسحات لشحنة متعددة القطع؛ يكتمل فقط إن كانت قطعها ممسوحة. */
+        if (viaId) return piecesTotalOf(o) > 1 ? recordPieceScans(o, stage, [], user.id) : recordAllPieceScans(o, stage, user.id);
+        const idxs = pieceIndexesByOrder.get(o.id) || [];
+        return recordPieceScans(o, stage, idxs, user.id);
+      };
+      if ((mode === 'intake' || mode === 'auto') && isIntake) {
+        const progress = await completePieces();
+        if (!progress.complete) { results.push({ key, code: o.code, result: 'partial_pieces', scanned: progress.count, total: progress.total, message: pieceProgressMessage(progress) }); return; }
+        if (!intakeIds.includes(o.id)) intakeIds.push(o.id);
+        results.push({ key, code: o.code, result: 'received_intake', message: 'استُلمت من الراسل وأصبحت جاهزة للتوزيع.' }); return;
+      }
       if ((mode === 'return' || mode === 'auto') && isReturn && (o.status === 'withCourier' || o.status === 'new')) { results.push({ key, code: o.code, result: 'error', message: 'سجّل حالة الشحنة أولًا قبل تأكيد استلامها بالمخزن.' }); return; }
       if ((mode === 'return' || mode === 'auto') && isReturn) {
-        if (o.status === 'postponed') { postponedIds.push(o.id); results.push({ key, code: o.code, result: 'received_return', message: 'استُلم المؤجل بالمخزن لإعادة التوزيع.' }); }
-        else { finalIds.push(o.id); results.push({ key, code: o.code, result: 'received_return', message: 'استُلم المرتجع النهائي بالمخزن بانتظار الراسل.' }); }
+        const progress = await completePieces();
+        if (!progress.complete) { results.push({ key, code: o.code, result: 'partial_pieces', scanned: progress.count, total: progress.total, message: pieceProgressMessage(progress) }); return; }
+        if (o.status === 'postponed') { if (!postponedIds.includes(o.id)) postponedIds.push(o.id); results.push({ key, code: o.code, result: 'received_return', message: 'استُلم المؤجل بالمخزن لإعادة التوزيع.' }); }
+        else { if (!finalIds.includes(o.id)) finalIds.push(o.id); results.push({ key, code: o.code, result: 'received_return', message: 'استُلم المرتجع النهائي بالمخزن بانتظار الراسل.' }); }
         return;
       }
       if (o.custody_status === 'warehouse_ready' || o.custody_status === 'warehouse_postponed' || o.custody_status === 'warehouse_return_final' || o.custody_status === 'warehouse_return' || (o.warehouse_received && !isWarehousePending(o, sectionInfo && sectionInfo.section_status))) {
@@ -2298,8 +2379,15 @@ async function api(req, res, url) {
       }
       results.push({ key, code: o.code, result: 'error', message: 'العهدة الحالية لا تقبل هذا الاستلام: ' + (CUSTODY_LABELS[o.custody_status] || o.custody_status) + '.' });
     };
-    codes.forEach(code => { if (seenKeys.has('c:' + code)) { results.push({ key: code, result: 'duplicate', message: 'الكود مكرر داخل القائمة.' }); return; } seenKeys.add('c:' + code); classify(code, byCode.get(code)); });
-    ids.forEach(id => { if (seenKeys.has('i:' + id)) return; seenKeys.add('i:' + id); classify(String(id), byId.get(id)); });
+    for (const code of codes) {
+      if (seenKeys.has('c:' + code)) { results.push({ key: code, result: 'duplicate', message: 'الكود مكرر داخل القائمة.' }); continue; }
+      seenKeys.add('c:' + code);
+      const o = byCode.get(code);
+      const idx = o ? scannedPieceIndex(code, o) : null;
+      if (o && idx != null) { if (!pieceIndexesByOrder.has(o.id)) pieceIndexesByOrder.set(o.id, []); pieceIndexesByOrder.get(o.id).push(idx); }
+      await classify(code, o, idx, false);
+    }
+    for (const id of ids) { if (seenKeys.has('i:' + id)) continue; seenKeys.add('i:' + id); await classify(String(id), byId.get(id), null, true); }
     await DB.transaction(async () => {
       if (intakeIds.length) {
         for (let i = 0; i < intakeIds.length; i += 400) {
@@ -2312,6 +2400,12 @@ async function api(req, res, url) {
           const chunk = ids.slice(i, i + 400);
           await DB.run("UPDATE orders SET warehouse_received=1, exchange_received=CASE WHEN is_exchange=1 THEN 1 ELSE exchange_received END, custody_status='" + custody + "', custody_since=?, returned_at=?, version=version+1, updated_at=CURRENT_TIMESTAMP WHERE id IN (" + placeholders(chunk.length) + ")", [custodySqlStamp(), custodySqlStamp(), ...chunk]);
         }
+      }
+      /* اكتمل الاستلام: مسح الإسناد القادم يبدأ من الصفر. */
+      const doneIds = [...intakeIds, ...postponedIds, ...finalIds];
+      for (let i = 0; i < doneIds.length; i += 400) {
+        const chunk = doneIds.slice(i, i + 400);
+        await DB.run("DELETE FROM piece_scans WHERE stage='assign' AND order_id IN (" + placeholders(chunk.length) + ')', chunk);
       }
     });
     await audit(user, 'warehouse.receive_bulk', 'order', '', null, { mode, intake: intakeIds.length, postponed: postponedIds.length, returns: finalIds.length, total: results.length });
@@ -2345,15 +2439,31 @@ async function api(req, res, url) {
     const results = [];
     const receiveIds = [];
     const seen = new Set();
-    const classifyReceipt = (key, o) => {
+    const receiptPieceIndexes = new Map();
+    const classifyReceipt = async (key, o, pieceIndex, viaId) => {
       if (!o) { results.push({ key, result: 'error', message: 'كود غير موجود في النظام.' }); return; }
       if (Number(o.merchant_id || 0) !== merchantId) { results.push({ key, code: o.code, result: 'error', message: 'الشحنة ليست لهذا الراسل.' }); return; }
-      if (o.custody_status === 'awaiting_pickup') { receiveIds.push(o.id); results.push({ key, code: o.code, result: 'received', message: 'استُلمت وأصبحت جاهزة للتوزيع.' }); return; }
+      if (!viaId && pieceIndex == null) { results.push({ key, code: o.code, result: 'error', message: 'الشحنة متعددة القطع؛ امسح كل قطعة على حدة (' + o.code + '-1 … ' + o.code + '-' + piecesTotalOf(o) + ').' }); return; }
+      if (o.custody_status === 'awaiting_pickup') {
+        const progress = viaId
+          ? (piecesTotalOf(o) > 1 ? await recordPieceScans(o, 'intake', [], user.id) : await recordAllPieceScans(o, 'intake', user.id))
+          : await recordPieceScans(o, 'intake', receiptPieceIndexes.get(o.id) || [], user.id);
+        if (!progress.complete) { results.push({ key, code: o.code, result: 'partial_pieces', scanned: progress.count, total: progress.total, message: pieceProgressMessage(progress) }); return; }
+        if (!receiveIds.includes(o.id)) receiveIds.push(o.id);
+        results.push({ key, code: o.code, result: 'received', message: 'استُلمت وأصبحت جاهزة للتوزيع.' }); return;
+      }
       if (o.custody_status === 'warehouse_ready') { results.push({ key, code: o.code, result: 'duplicate', message: 'مستلمة من قبل وجاهزة للتوزيع.' }); return; }
       results.push({ key, code: o.code, result: 'error', message: 'العهدة الحالية لا تقبل استلام دفعة: ' + (CUSTODY_LABELS[o.custody_status] || o.custody_status) + '.' });
     };
-    codes.forEach(code => { if (seen.has('c:' + code)) { results.push({ key: code, result: 'duplicate', message: 'الكود مكرر داخل المحضر.' }); return; } seen.add('c:' + code); classifyReceipt(code, byCode.get(code)); });
-    ids.forEach(id => { if (seen.has('i:' + id)) return; seen.add('i:' + id); classifyReceipt(String(id), byId.get(id)); });
+    for (const code of codes) {
+      if (seen.has('c:' + code)) { results.push({ key: code, result: 'duplicate', message: 'الكود مكرر داخل المحضر.' }); continue; }
+      seen.add('c:' + code);
+      const o = byCode.get(code);
+      const idx = o ? scannedPieceIndex(code, o) : null;
+      if (o && idx != null) { if (!receiptPieceIndexes.has(o.id)) receiptPieceIndexes.set(o.id, []); receiptPieceIndexes.get(o.id).push(idx); }
+      await classifyReceipt(code, o, idx, false);
+    }
+    for (const id of ids) { if (seen.has('i:' + id)) continue; seen.add('i:' + id); await classifyReceipt(String(id), byId.get(id), null, true); }
     const receivedCodes = results.filter(r => r.result === 'received').map(r => r.code);
     const rejected = results.filter(r => r.result !== 'received');
     const shortage = Math.max(0, declared - receivedCodes.length);
@@ -2568,8 +2678,10 @@ async function api(req, res, url) {
     const b = await readBody(req); if (!String(b.name || '').trim()) return err(res, 400, 'اسم الراسل مطلوب.');
     const mode = ['free', 'charged'].includes(b.return_charge_mode) ? b.return_charge_mode : 'inherit';
     const maxAttempts = b.max_attempts === '' || b.max_attempts == null ? null : Math.max(1, Math.floor(C.num(b.max_attempts)) || 0) || null;
-    const id = await DB.insertId('INSERT INTO merchants(name,phone,display_name,hide_sender_name,return_charge_mode,max_attempts) VALUES(?,?,?,?,?,?)',
-      [b.name, b.phone || '', String(b.display_name || '').trim(), b.hide_sender_name ? 1 : 0, mode, maxAttempts]);
+    const compensationCap = b.compensation_cap === '' || b.compensation_cap == null ? null : C.round2(C.num(b.compensation_cap));
+    if (compensationCap !== null && !(compensationCap >= 0)) return err(res, 400, 'سقف التعويض غير صالح.');
+    const id = await DB.insertId('INSERT INTO merchants(name,phone,display_name,hide_sender_name,return_charge_mode,max_attempts,compensation_cap) VALUES(?,?,?,?,?,?,?)',
+      [b.name, b.phone || '', String(b.display_name || '').trim(), b.hide_sender_name ? 1 : 0, mode, maxAttempts, compensationCap]);
     await audit(user, 'merchant.create', 'merchant', id, null, { name: b.name, return_charge_mode: mode });
     return send(res, 200, { ok: true, id });
   }
@@ -2581,10 +2693,12 @@ async function api(req, res, url) {
     const b = await readBody(req);
     const mode = b.return_charge_mode !== undefined ? (['free', 'charged'].includes(b.return_charge_mode) ? b.return_charge_mode : 'inherit') : (merchant.return_charge_mode || 'inherit');
     const maxAttempts = b.max_attempts !== undefined ? (b.max_attempts === '' || b.max_attempts == null ? null : Math.max(1, Math.floor(C.num(b.max_attempts)) || 0) || null) : merchant.max_attempts;
-    await DB.run('UPDATE merchants SET name=?, phone=?, display_name=?, hide_sender_name=?, return_charge_mode=?, max_attempts=? WHERE id=?',
+    const compensationCap = b.compensation_cap !== undefined ? (b.compensation_cap === '' || b.compensation_cap == null ? null : C.round2(C.num(b.compensation_cap))) : merchant.compensation_cap;
+    if (compensationCap !== null && !(compensationCap >= 0)) return err(res, 400, 'سقف التعويض غير صالح.');
+    await DB.run('UPDATE merchants SET name=?, phone=?, display_name=?, hide_sender_name=?, return_charge_mode=?, max_attempts=?, compensation_cap=? WHERE id=?',
       [String(b.name || merchant.name), b.phone !== undefined ? String(b.phone || '') : merchant.phone,
        b.display_name !== undefined ? String(b.display_name || '').trim() : (merchant.display_name || ''),
-       b.hide_sender_name !== undefined ? (b.hide_sender_name ? 1 : 0) : (merchant.hide_sender_name || 0), mode, maxAttempts, merchant.id]);
+       b.hide_sender_name !== undefined ? (b.hide_sender_name ? 1 : 0) : (merchant.hide_sender_name || 0), mode, maxAttempts, compensationCap, merchant.id]);
     await audit(user, 'merchant.update', 'merchant', merchant.id, merchant, b);
     return send(res, 200, { ok: true, merchant: await DB.get('SELECT * FROM merchants WHERE id=?', [merchant.id]) });
   }
@@ -2675,7 +2789,8 @@ async function api(req, res, url) {
           customer_name: o.customer_name || '',
           phone: o.phone || '', phone2: o.phone2 || '', area_name: o.area_name || '', address: o.address || '',
           sort_code: o.area_sort_code || '', governorate: o.area_governorate || '',
-          cod_amount: C.num(o.cod_amount), prepaid: !!o.prepaid, pieces_count: pieces,
+          /* مبلغ التحصيل على القطعة الأولى فقط حتى لا يُحصَّل مرتين؛ باقي القطع تابعة. */
+          cod_amount: C.num(o.cod_amount), show_cod: i === 1, prepaid: !!o.prepaid, pieces_count: pieces,
           sender_order_ref: o.sender_order_ref || '', content_desc: o.content_desc || '',
           is_exchange: !!o.is_exchange, allow_open: !!o.allow_open, notes: o.notes || ''
         });
@@ -2841,6 +2956,14 @@ async function api(req, res, url) {
       const sectionInfo = (await warehouseSectionStatuses([oid])).get(oid);
       if (!isWarehousePending(raw, sectionInfo && sectionInfo.section_status)) return send(res, 200, { ok: true, duplicate: true, warehouse_received: !!raw.warehouse_received, exchange_received: !!raw.exchange_received });
       if (raw.status === 'withCourier' || raw.status === 'new') return err(res, 400, 'سجّل حالة الشحنة أولًا قبل تأكيد استلامها بالمخزن.');
+      /* شحنة متعددة القطع: زر الاستلام لا يتجاوز عدّ القطع؛ تُمسح كل قطعة أولًا. */
+      if (piecesTotalOf(raw) > 1) {
+        const progress = await recordPieceScans(raw, 'return', [], user.id);
+        if (!progress.complete) return err(res, 400, pieceProgressMessage(progress) + ' امسح كل قطعة من شاشة المخزن.');
+      } else {
+        await recordAllPieceScans(raw, 'return', user.id);
+      }
+      await clearPieceScans(oid, ['assign']);
       await DB.run('UPDATE orders SET warehouse_received=1, exchange_received=CASE WHEN ? THEN 1 ELSE exchange_received END, custody_status=?, custody_since=?, returned_at=?, version=version+1, updated_at=CURRENT_TIMESTAMP WHERE id=?', [b.exchange || (raw.is_exchange && ['delivered', 'partial'].includes(raw.status)) ? 1 : 0, returnedCustodyFor(raw), custodySqlStamp(), custodySqlStamp(), oid]);
       await audit(user, 'order.warehouse_receive', 'order', oid, null, b);
       return send(res, 200, { ok: true });
@@ -2878,6 +3001,8 @@ async function api(req, res, url) {
       }
       const amount = bearer === 'source' ? 0 : (b.incident_amount == null || b.incident_amount === '' ? C.round2(C.num(raw.cod_amount)) : C.round2(C.num(b.incident_amount)));
       if (bearer !== 'source' && !(amount > 0)) return err(res, 400, 'مبلغ التعويض يجب أن يكون أكبر من صفر.');
+      const capMerchant = raw.merchant_id ? await DB.get('SELECT compensation_cap FROM merchants WHERE id=?', [raw.merchant_id]) : null;
+      if (capMerchant && capMerchant.compensation_cap != null && amount > C.num(capMerchant.compensation_cap)) return err(res, 400, 'التعويض (' + amount + ' جنيه) يتجاوز سقف تعويض الراسل (' + C.num(capMerchant.compensation_cap) + ' جنيه).');
       /* لا تغيير لحالة الشحنة ولا لقيد المندوب: تقفيلة الرحلة السابقة تبقى كما هي،
          والتعويض يظهر في كشف الراسل من حقول الحادثة المخزنية وحدها. */
       await DB.run('UPDATE orders SET custody_status=?, custody_since=?, incident_type=?, incident_bearer=?, incident_amount=?, incident_note=?, incident_by=?, incident_at=?, incident_scope=?, version=version+1, updated_at=CURRENT_TIMESTAMP WHERE id=?',
@@ -2903,6 +3028,8 @@ async function api(req, res, url) {
       }
       const amount = bearer === 'source' ? 0 : (b.incident_amount == null || b.incident_amount === '' ? C.round2(C.num(raw.cod_amount)) : C.round2(C.num(b.incident_amount)));
       if (bearer !== 'source' && !(amount > 0)) return err(res, 400, 'مبلغ التعويض يجب أن يكون أكبر من صفر.');
+      const capMerchant2 = raw.merchant_id ? await DB.get('SELECT compensation_cap FROM merchants WHERE id=?', [raw.merchant_id]) : null;
+      if (capMerchant2 && capMerchant2.compensation_cap != null && amount > C.num(capMerchant2.compensation_cap)) return err(res, 400, 'التعويض (' + amount + ' جنيه) يتجاوز سقف تعويض الراسل (' + C.num(capMerchant2.compensation_cap) + ' جنيه).');
       const link = await activeTripLink(oid);
       let courierId = null;
       if (bearer === 'courier') {
@@ -3027,7 +3154,7 @@ async function api(req, res, url) {
       await DB.run("UPDATE orders SET status='delivered', delivery_channel='office', actual_collected_amount=?, exchange_received=CASE WHEN is_exchange=1 THEN 1 ELSE exchange_received END, custody_status='closed', custody_since=?, current_trip_id=NULL, current_trip_courier_id=NULL, version=version+1, updated_at=CURRENT_TIMESTAMP WHERE id=?",
         [raw.cod_amount, custodySqlStamp(), oid]);
       await audit(user, 'order.office_delivery', 'order', oid, { status: o.status }, { status: 'delivered', delivery_channel: 'office', collected: raw.cod_amount });
-      return send(res, 200, { ok: true, delivery_channel: 'office' });
+      return send(res, 200, { ok: true, delivery_channel: 'office', collected: C.round2(C.num(raw.cod_amount)), prepaid: !!raw.prepaid, code: raw.code, customer_name: raw.customer_name || '' });
     }
     const collected = st === 'delivered' ? raw.cod_amount : 0;
     const custody = st === 'delivered' && !raw.is_exchange ? 'closed' : (link ? 'with_courier' : raw.custody_status);
@@ -3202,7 +3329,8 @@ async function api(req, res, url) {
     }
     const b = req.method === 'POST' ? await readBody(req) : {};
     if (kind === 'assign') {
-      if (!requireRole(res, user, ['office', 'manager'])) return;
+      /* إضافة الشحنات من إدارة الرحلة تصحيح للمدير فقط؛ الإسناد اليومي بالاسكان من قسم المناديب. */
+      if (!requireRole(res, user, ['manager'])) return;
       if (trip.status !== 'active') return err(res, 400, 'الإسناد لرحلة مجمعة نشطة فقط؛ الموجة الثانية رحلة جديدة.');
       const result = await assignOrdersBatch(tid, b.order_ids || [], b.courier_user_id ? Number(b.courier_user_id) : null);
       await audit(user, 'trip.assign', 'trip', tid, null, { assigned: result.assigned, trip_courier_id: result.trip_courier_id || null, rejected: result.rejected.length });

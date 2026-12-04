@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>سيستم شركة شحن</title>
-<link rel="stylesheet" href="assets/styles.css?v=15">
+<link rel="stylesheet" href="assets/styles.css?v=16">
 </head>
 <body>
 <div id="globalProgress" class="global-progress" aria-hidden="true"><span></span></div>
@@ -197,7 +197,7 @@
           <button id="importExcelBtn" type="button">استيراد Excel</button>
           <span id="selectedCount" class="muted"></span>
         </div>
-        <p class="muted">الإسناد بالاسكان من قسم «المناديب» أو من بطاقة «إدارة الرحلة النشطة» في شاشة الرحلات، وللشحنات المستلمة بالمخزن فقط (جاهزة للتوزيع أو مؤجلة بالمخزن).</p>
+        <p class="muted">الإسناد بالاسكان من قسم «المناديب» فقط، وللشحنات المستلمة بالمخزن كاملة القطع (جاهزة للتوزيع أو مؤجلة بالمخزن).</p>
         <div class="inline-form">
           <select id="labelFormat" aria-label="مقاس البوليصة"><option value="thermal">حرارية 100×150مم</option><option value="a4">A4 — أربع بوليصات</option></select>
           <button id="printLabelsBtn" type="button">طباعة بوليصات المحدد أو المعروض</button>
@@ -225,8 +225,8 @@
 
     <section id="tripsView" class="view" hidden>
       <section class="card trip-manage-card" id="tripManageCard">
-        <h3>إدارة الرحلة النشطة — الإسناد هنا فقط</h3>
-        <p class="muted">اختر رحلة من جدول الرحلات بالأسفل أو افتح رحلة جديدة، ثم أضف الشحنات الجاهزة بالمخزن لقسم المندوب من هنا.</p>
+        <h3>إدارة الرحلة النشطة — تصحيح للمدير فقط</h3>
+        <p class="muted">الإسناد اليومي بالاسكان من قسم «المناديب». إضافة الشحنات من هنا تصحيح للمدير فقط؛ اختر رحلة من جدول الرحلات بالأسفل لمراجعة أقسامها وتقفيلاتها.</p>
         <div id="tripManage"></div>
       </section>
 
@@ -279,12 +279,13 @@
         <p class="muted">امسح كود المندوب (C-رقم) لبدء جلسة إسناد له، ثم امسح أكواد الشحنات الجاهزة بالمخزن؛ تُسند لقسمه في رحلة اليوم النشطة. القائمة المنسدلة بديل احتياطي.</p>
         <div id="scanSession" class="scan-session" aria-live="polite">لا جلسة إسناد نشطة — امسح كود مندوب أو اختره من القائمة.</div>
         <div class="inline-form">
-          <select id="scanAssignCourier" aria-label="المندوب"></select>
+          <select id="scanAssignCourier" aria-label="المندوب"><option value="">— اختر مندوب —</option></select>
           <input id="scanAssignCode" type="text" autocomplete="off" placeholder="امسح كود المندوب أو الشحنة ثم Enter">
           <button id="scanAssignBtn" type="button" class="primary">إسناد للمندوب</button>
+          <button id="scanSessionEnd" type="button" hidden>إنهاء الجلسة</button>
         </div>
         <p id="scanAssignResult" class="scan-result" aria-live="polite"></p>
-        <div class="card-actions"><button id="tripsManageLink" type="button">إدارة الرحلات والتقفيلات</button></div>
+        <div class="card-actions"><button id="printCourierCards" type="button">طباعة كروت أكواد المناديب</button><button id="tripsManageLink" type="button">إدارة الرحلات والتقفيلات</button></div>
       </section>
       <section class="card">
         <h3>المناديب اليوم</h3>
@@ -419,6 +420,7 @@
             <select name="return_charge_mode"><option value="inherit">حسب إعداد الشركة العام</option><option value="free">مجاني دائمًا</option><option value="charged">بشحن على الراسل دائمًا</option></select>
           </label>
           <label>أقصى محاولات توصيل (اختياري) <input name="max_attempts" type="number" min="1" step="1" inputmode="numeric" placeholder="فارغ = بلا حد"></label>
+          <label>سقف التعويض (اختياري) <input name="compensation_cap" inputmode="decimal" placeholder="فارغ = بلا سقف"></label>
           <button type="submit">إضافة راسل</button>
         </form>
         <form id="areaForm" class="form compact" novalidate>
@@ -493,7 +495,7 @@
 </div>
 
 <div id="printArea" class="print-area" aria-hidden="true"></div>
-<script src="assets/calc.js?v=15"></script>
-<script src="assets/app.js?v=15"></script>
+<script src="assets/calc.js?v=16"></script>
+<script src="assets/app.js?v=16"></script>
 </body>
 </html>
