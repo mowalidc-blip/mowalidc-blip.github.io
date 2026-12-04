@@ -17,7 +17,7 @@ let sqlite = null;
 let pool = null;
 let initPromise = null;
 /* عند تغيير الجداول أو الفهارس أو الترحيلات يجب رفع هذه النسخة حتى تُعاد التهيئة مرة واحدة. */
-const SCHEMA_VERSION = '2026-12-04-return-session-whatsapp-barcode-v1';
+const SCHEMA_VERSION = '2026-12-04-scanner-external-reuse-v1';
 
 function pgSql(sql) {
   // ترجمة ? إلى $n خارج النصوص المفردة فقط، حتى لا تُفسد علامة استفهام داخل قيمة نصية.
@@ -128,8 +128,9 @@ const INDEXES = [
   /* طلب نقل معلق واحد فقط لكل شحنة على مستوى قاعدة البيانات: مسحان متزامنان
      من مندوبين لا يخلقان طلبين معلقين؛ الثاني يُرفض بقيد فريد. */
   "CREATE UNIQUE INDEX IF NOT EXISTS idx_transfer_requests_one_pending ON custody_transfer_requests(order_id) WHERE status='pending'",
-  /* باركود الشركة الخارجي فريد داخل الشركة؛ الفراغ مسموح لشحنات بلا ملصق. */
-  "CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_external_ref_unique ON orders(external_ref) WHERE external_ref IS NOT NULL AND external_ref<>''",
+  /* باركود الشركة الخارجي فريد بين الشحنات النشطة فقط؛ المنتهية/المسوّاة
+     لا تمنع إعادة استخدام ملصقها، والفراغ مسموح لشحنات بلا ملصق. */
+  "CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_external_ref_active_unique ON orders(external_ref) WHERE external_ref IS NOT NULL AND external_ref<>'' AND settled=0 AND custody_status<>'closed' AND COALESCE(handed_to_sender_at,'')=''",
   'CREATE INDEX IF NOT EXISTS idx_orders_sync_ref ON orders(sync_ref)'
 ];
 
@@ -428,6 +429,7 @@ const TRANSFER_OFFICE_APPROVAL_COLUMNS = [
   ['decision_reason', "TEXT DEFAULT ''"]
 ];
 const RETURN_WHATSAPP_BARCODE_BACKFILL_SQL = [
+  'DROP INDEX IF EXISTS idx_orders_external_ref_unique',
   "UPDATE orders SET sync_ref=external_ref WHERE COALESCE(sync_ref,'')='' AND external_ref LIKE 'ord-%'",
   "UPDATE orders SET external_ref='' WHERE COALESCE(sync_ref,'')<>'' AND external_ref=sync_ref AND external_ref LIKE 'ord-%'",
   "UPDATE orders SET external_ref='' WHERE COALESCE(external_ref,'')<>'' AND id NOT IN (SELECT MIN(id) FROM orders WHERE COALESCE(external_ref,'')<>'' GROUP BY external_ref)",

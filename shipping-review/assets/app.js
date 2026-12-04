@@ -31,7 +31,8 @@ const ACTION_LABELS = {
   'order.not_found': 'تعليم طرد غير موجود فعليًا', 'order.not_found_cleared': 'إلغاء علامة غير موجود بالمسح', 'order.custody_conflict': 'تعارض عهدة بالمخزن',
   'order.register_in_warehouse': 'تسجيل وجود طرد بالمخزن', 'parcel_shortage.recorded': 'تسجيل عجز طرد', 'parcel_shortage.resolved': 'حسم عجز طرد',
   'custody_transfer.requested': 'طلب نقل عهدة بالمسح', 'custody_transfer.approved': 'موافقة نقل عهدة', 'custody_transfer.rejected': 'رفض نقل عهدة',
-  'warehouse_location.create': 'إضافة مكان مخزن', 'warehouse_location.update': 'تعديل مكان مخزن', 'courier.scan_assign_transfer': 'نقل عهدة بإسناد بالاسكان'
+  'warehouse_location.create': 'إضافة مكان مخزن', 'warehouse_location.update': 'تعديل مكان مخزن', 'courier.scan_assign_transfer': 'نقل عهدة بإسناد بالاسكان',
+  'order.whatsapp_status_sent': 'فتح رسالة واتساب للإرسال', 'order.external_ref_link': 'ربط باركود شركة'
 };
 const ENTITY_LABELS = { order: 'شحنة', trip: 'رحلة', user: 'مستخدم', merchant: 'راسل', area: 'منطقة', evasion: 'طلب تهرب', settings: 'إعدادات', sync_exception: 'استثناء مزامنة', backup: 'نسخة احتياطية' };
 const ROUTES = {
@@ -1125,7 +1126,7 @@ function updateOrderFeePreview() {
 }
 
 function orderSearchText(o) {
-  return [o.code, o.customer_name, o.phone, normalizePhone(o.phone), merchantName(o.merchant_id), areaName(o), STATUSES[o.status] || '', o.address].join(' ').toLowerCase();
+  return [o.code, o.external_ref || '', o.customer_name, o.phone, normalizePhone(o.phone), merchantName(o.merchant_id), areaName(o), STATUSES[o.status] || '', o.address].join(' ').toLowerCase();
 }
 function filteredOrders() {
   const q = ($('#orderSearch').value || '').trim().toLowerCase();
@@ -1149,8 +1150,8 @@ function whatsappButtonsHtml(o) {
   let html = '<button type="button" data-whatsapp-sender="' + o.id + '"' + (senderValid ? '' : ' disabled title="رقم هاتف الراسل غير صالح أو غير مسجل"') + '>إرسال الحالة واتساب للراسل</button>';
   if (!senderValid) html += '<br><small class="neg">رقم هاتف الراسل غير صالح أو غير مسجل</small>';
   html += ' <button type="button" data-whatsapp-customer="' + o.id + '"' + (customerValid ? '' : ' disabled title="رقم هاتف العميل غير صالح"') + '>واتساب للعميل</button>';
-  if (o.whatsapp_sender_notified_at) html += '<br><small>اتبلغ الراسل ' + esc(fmtDate(o.whatsapp_sender_notified_at)) + '</small>';
-  if (o.whatsapp_customer_notified_at) html += '<br><small>اتبلغ العميل ' + esc(fmtDate(o.whatsapp_customer_notified_at)) + '</small>';
+  if (o.whatsapp_sender_notified_at) html += '<br><small>اتفتحت للإرسال للراسل ' + esc(fmtDate(o.whatsapp_sender_notified_at)) + '</small>';
+  if (o.whatsapp_customer_notified_at) html += '<br><small>اتفتحت للإرسال للعميل ' + esc(fmtDate(o.whatsapp_customer_notified_at)) + '</small>';
   return html;
 }
 async function sendWhatsappStatus(orderId, target, btn) {
@@ -1179,7 +1180,7 @@ async function linkBarcodeFlow(orderId, btn) {
     '<label>باركود الشركة <input name="external_ref" required placeholder="امسح الملصق هنا" value="' + esc(o.external_ref || '') + '"></label>';
   await showModal({ title: 'ربط باركود الشركة', bodyHtml: body, confirmText: 'ربط الباركود', validate: v => !String(v.external_ref || '').trim() ? 'امسح أو اكتب باركود الشركة.' : '', onConfirm: async values => {
     await withButtonLock(btn, async () => {
-      await ApiClient.post('/api/orders/' + orderId + '/external-ref', { external_ref: values.external_ref });
+      await ApiClient.post('/api/orders/' + orderId + '/external-ref', { external_ref: ShippingCalc.normalizeScanInput(String(values.external_ref || '').trim()).trim() });
       toast('رُبط باركود الشركة بالشحنة ' + o.code + '.');
       await load();
     }, { keepDisabledOnSuccess: true, loadingText: 'جاري الربط…' });
@@ -1293,7 +1294,7 @@ async function editOrderFlow(orderId, btn) {
   }, onConfirm: async values => {
     if (!navigator.onLine || sessionExpired) throw new Error('تعديل بيانات الشحنة يحتاج اتصالًا وجلسة نشطة.');
     await withButtonLock(btn, async () => {
-      const r = await ApiClient.post('/api/orders/' + orderId + '/edit', { customer_name: values.customer_name, phone: values.phone, address: values.address, area_id: Number(values.area_id), cod_amount: values.prepaid ? 0 : Number(values.cod_amount), prepaid: !!values.prepaid, multiplier: Number(values.multiplier), extra_bearer: values.extra_bearer, allow_open: !!values.allow_open, notes: values.notes, pieces_count: Number(values.pieces_count) || 1, sender_order_ref: values.sender_order_ref || '', external_ref: values.external_ref || '', phone2: values.phone2 || '', content_desc: values.content_desc || '', reason: values.reason || '' });
+      const r = await ApiClient.post('/api/orders/' + orderId + '/edit', { customer_name: values.customer_name, phone: values.phone, address: values.address, area_id: Number(values.area_id), cod_amount: values.prepaid ? 0 : Number(values.cod_amount), prepaid: !!values.prepaid, multiplier: Number(values.multiplier), extra_bearer: values.extra_bearer, allow_open: !!values.allow_open, notes: values.notes, pieces_count: Number(values.pieces_count) || 1, sender_order_ref: values.sender_order_ref || '', external_ref: ShippingCalc.normalizeScanInput(String(values.external_ref || '').trim()).trim(), phone2: values.phone2 || '', content_desc: values.content_desc || '', reason: values.reason || '' });
       toast(r.refrozen ? 'تم حفظ التعديل وإعادة تجميد الأسعار.' : 'تم حفظ التعديل.');
       await load();
     }, { keepDisabledOnSuccess: true, loadingText: 'جاري حفظ التعديل…' });
@@ -1977,22 +1978,28 @@ function beep(freq, ms) {
 }
 let lastScanCode = '';
 let lastScanAt = 0;
-let scanBusy = false;
-async function scanReceive(code) {
+/* طابور مسح متتالٍ: الكود يُلتقط ويُفرغ الحقل فورًا، ثم يُعالج بالتتابع
+   دون فقد؛ لكل مسح نتيجته ونغمته حتى عند مسح 50 طردًا متتاليًا. */
+const warehouseScanQueue = ShippingCalc.createScanQueue(code => processScanReceive(code));
+function scanReceive(rawCode) {
+  const code = ShippingCalc.normalizeScanInput(String(rawCode || '').trim()).trim();
+  if (!code) return Promise.resolve();
+  return warehouseScanQueue.push(code);
+}
+async function processScanReceive(code) {
   const box = $('#scanBox');
   const result = $('#scanResult');
   const now = Date.now();
-  /* نفس الكود خلال ثانيتين: تجاهل هادئ بلا صوت خطأ وبلا طلب خادم جديد. */
-  if (scanBusy || ShippingCalc.shouldIgnoreScan(lastScanCode, lastScanAt, code, now, 2000)) {
+  /* نفس الكود خلال ثانيتين: نتيجة تكرار هادئة لهذا المسح بلا طلب خادم جديد. */
+  if (ShippingCalc.shouldIgnoreScan(lastScanCode, lastScanAt, code, now, 2000)) {
     if (box) box.className = 'scan-box scan-dup';
     if (result) result.textContent = 'تم مسحه للتو: ' + code;
     const dupInput = $('#scanCode');
-    if (dupInput) { dupInput.value = ''; dupInput.focus(); }
+    if (dupInput) dupInput.focus();
     return;
   }
   lastScanCode = String(code || '').trim();
   lastScanAt = now;
-  scanBusy = true;
   try {
     const courierMatch = String(code || '').trim().match(/^C-(\d+)$/i);
     if (courierMatch) {
@@ -2002,6 +2009,7 @@ async function scanReceive(code) {
       returnSessionGeneral = false;
       returnSessionAt = Date.now();
       renderWarehouseLocationControls();
+      await refreshReturnSessionProgress();
       beep(660, 100);
       if (box) box.className = 'scan-box scan-ok';
       if (result) result.textContent = 'بدأت جلسة رجوع للمندوب ' + courier.name + '. امسح طروده الراجعة الآن.';
@@ -2069,14 +2077,10 @@ async function scanReceive(code) {
     beep(220, 220);
     if (box) box.className = 'scan-box scan-err';
     if (result) result.textContent = 'خطأ: ' + e.message;
-  } finally {
-    scanBusy = false;
   }
+  await refreshReturnSessionProgress();
   const input = $('#scanCode');
-  if (input) {
-    input.value = '';
-    input.focus();
-  }
+  if (input) input.focus();
 }
 function isInteractiveElement(el) {
   return !!el && el !== document.body && (!!el.isContentEditable || (el.matches && el.matches('input,select,textarea,button,[contenteditable="true"]')));
@@ -2130,6 +2134,22 @@ function renderWarehouseLocationControls() {
     ? 'جلسة مكان: ' + (warehouseSessionLocation.scan_code || ('LOC-' + warehouseSessionLocation.code)) + ' — ' + warehouseSessionLocation.name + ' (كل الطرود التالية على هذا الرف حتى مسح رف آخر؛ تنتهي بعد 10 دقائق خمول)'
     : 'جلسة مكان: تلقائي — العادي على رف فرز منطقته، والمرتجع/اللاغي على رف راسله، والمؤجل على رف تاريخه.';
 }
+/* تقدم جلسة الرجوع حيًا: اسم المندوب كبيرًا وعدّاد «رجّع X من Y» والناقص. */
+async function refreshReturnSessionProgress() {
+  const box = $('#returnSessionProgress');
+  if (!box) return;
+  const session = activeReturnSession();
+  if (!session.courierId) { box.innerHTML = ''; return; }
+  try {
+    const r = await ApiClient.get('/api/warehouse/return-session-progress?courier_user_id=' + session.courierId);
+    const missing = r.missing || [];
+    box.innerHTML = '<div class="return-progress"><strong class="return-progress-name">' + esc(r.courier_name) + '</strong>' +
+      '<span class="return-progress-count">رجّع ' + numHtml(r.returned_count) + ' من ' + numHtml(r.expected_total) + '</span>' +
+      (missing.length
+        ? '<ul class="return-progress-missing">' + missing.map(m => '<li>' + codeHtml(m.code) + ' — ' + statusBadge(m.status) + (m.pieces_total > 1 ? ' — ناقص ' + numHtml(m.pieces_missing) + ' من ' + numHtml(m.pieces_total) + ' قطعة' : '') + '</li>').join('') + '</ul>'
+        : '<p class="muted">كل الطرود المتوقع رجوعها استُلمت.</p>') + '</div>';
+  } catch (e) { /* التقدم تحسين عرض؛ فشله لا يعطّل المسح */ }
+}
 function renderWarehouse() {
   const listBox = $('#warehouseList');
   if (!listBox || !S || !['manager', 'office', 'warehouse'].includes(S.user.role)) return;
@@ -2166,13 +2186,19 @@ function renderWarehouse() {
   WAREHOUSE_CATEGORIES.forEach(c => counts[c.id] = c.id === 'all' ? pending.length : pending.filter(o => warehouseCategory(o) === c.id).length);
   $('#warehouseChips').innerHTML = WAREHOUSE_CATEGORIES.map(c => '<button type="button" class="chip' + (warehouseFilter === c.id ? ' active' : '') + '" data-wh-filter="' + c.id + '">' + esc(c.label) + ' — ' + numHtml(counts[c.id] || 0) + '</button>').join('');
   $$('[data-wh-filter]').forEach(b => b.onclick = () => { warehouseFilter = b.dataset.whFilter; renderWarehouse(); });
-  const q = ($('#warehouseSearch').value || '').trim().toLowerCase();
-  const list = pending.filter(o => (warehouseFilter === 'all' || warehouseCategory(o) === warehouseFilter) && (!q || orderSearchText(o).includes(q)));
+  const qRaw = ($('#warehouseSearch').value || '').trim();
+  const q = qRaw.toLowerCase();
+  /* بحث «دوّر على أوردر»: كود مكتوب بتخطيط عربي يُحوَّل ويُبحث به أيضًا،
+     دون تحويل بحث الأسماء العربية الحرة. */
+  const qNorm = ShippingCalc.normalizeScanInput(qRaw).trim().toLowerCase();
+  const qCodeLike = qNorm !== q && (/[0-9]/.test(qNorm) || /^(loc-|c-)/.test(qNorm));
+  const matchQ = o => !q || orderSearchText(o).includes(q) || (qCodeLike && orderSearchText(o).includes(qNorm));
+  const list = pending.filter(o => (warehouseFilter === 'all' || warehouseCategory(o) === warehouseFilter) && matchQ(o));
   $('#warehouseCount').textContent = 'بانتظار الاستلام من الرواسل: ' + (whIntakeTotal || whIntake.length) + ' — طرود راجعة: ' + (whReturnsTotal || pending.length);
   const whGuard = listGuardHtml('warehouse', 'جاري تحميل قوائم المخزن…', 'تعذر تحميل قوائم المخزن');
   const intakeBox = $('#intakeList');
   if (intakeBox) {
-    const intakeList = whIntake.filter(o => !q || orderSearchText(o).includes(q));
+    const intakeList = whIntake.filter(matchQ);
     intakeBox.innerHTML = whGuard ? whGuard : intakeList.length ? intakeList.map(o => '<article class="warehouse-card"><h4>' + codeHtml(o.code) + ' — ' + esc(o.customer_name) + '</h4><p><span class="badge badge-neutral">' + esc(o.custody_label || 'بانتظار الاستلام من الراسل') + '</span> ' + locationBadgeHtml(o) + ' ' + custodyFlagsHtml(o) + '</p><p>الراسل: ' + esc(merchantName(o.merchant_id)) + ' — المنطقة: ' + esc(areaName(o)) + '</p>' + (canReceiveWarehouse() ? '<div class="card-actions"><button type="button" class="primary big" data-intake-receive="' + esc(o.code) + '">استلام من الراسل</button></div>' : '') + '</article>').join('') : emptyState('لا شحنات بانتظار الاستلام من الرواسل', 'الشحنات المستوردة أو المسجلة حديثًا تظهر هنا حتى تُستلم بالمخزن.');
     $$('[data-intake-receive]', intakeBox).forEach(b => b.onclick = () => scanReceive(b.dataset.intakeReceive));
   }
@@ -2190,7 +2216,7 @@ function renderWarehouse() {
   $$('[data-wh-receive]', listBox).forEach(b => b.onclick = () => confirmWarehouseReceipt(Number(b.dataset.whReceive), b.dataset.ex === '1', b));
   const storedBox = $('#warehouseStoredList');
   if (storedBox) {
-    const storedList = whStored.filter(o => !q || orderSearchText(o).includes(q));
+    const storedList = whStored.filter(matchQ);
     storedBox.innerHTML = whGuard ? whGuard : storedList.length ? storedList.map(o => '<article class="warehouse-card"><h4>' + codeHtml(o.code) + ' — ' + esc(o.customer_name) + '</h4><p>' + statusBadge(o.status) + ' ' + locationBadgeHtml(o) + ' ' + custodyFlagsHtml(o) + '</p><p>العهدة: ' + esc(o.custody_summary || o.custody_label || '') + ' — الراسل: ' + esc(merchantName(o.merchant_id)) + ' — المنطقة: ' + esc(areaName(o)) + '</p><p class="muted">آخر مسح: ' + (o.last_scan_at ? esc(o.last_scan_label || '') + ' — ' + esc(fmtDate(o.last_scan_at)) + (o.last_scan_by ? ' — بواسطة ' + esc(o.last_scan_by) : '') : 'لا مسح مسجل') + '</p><div class="card-actions"><button type="button" class="big" data-not-found="' + o.id + '">مش لاقيه</button></div></article>').join('') : emptyState('لا طرود مخزنة حاليًا', 'الطرود المستلمة بالمخزن تظهر هنا بمكانها الفعلي.');
     $$('[data-not-found]', storedBox).forEach(b => b.onclick = () => markNotFound(Number(b.dataset.notFound), b));
   }
@@ -3236,6 +3262,7 @@ function bindEvents() {
     else if (returnSessionSelect.value) { returnSessionCourierId = Number(returnSessionSelect.value); returnSessionGeneral = false; returnSessionAt = Date.now(); }
     else { returnSessionCourierId = null; returnSessionGeneral = false; returnSessionAt = 0; }
     renderWarehouseLocationControls();
+    refreshReturnSessionProgress();
     const scanInput = $('#scanCode');
     if (scanInput) scanInput.focus();
   });
@@ -3385,10 +3412,17 @@ function bindEvents() {
       setScanSession(c || null);
       if (scanSession) { beep(true); $('#scanAssignResult').textContent = 'بدأت جلسة إسناد للمندوب ' + scanSession.name + '. امسح الشحنات الآن.'; $('#scanAssignCode').focus(); }
     });
-    const runScanAssign = async () => {
-      const code = $('#scanAssignCode').value.trim();
-      const resultEl = $('#scanAssignResult');
+    /* طابور إسناد متتالٍ: الالتقاط والتفريغ فورًا ثم المعالجة بالتتابع. */
+    const assignScanQueue = ShippingCalc.createScanQueue(code => processScanAssign(code));
+    const runScanAssign = () => {
+      const code = ShippingCalc.normalizeScanInput($('#scanAssignCode').value.trim()).trim();
+      $('#scanAssignCode').value = '';
+      $('#scanAssignCode').focus();
       if (!code) return toast('امسح كود المندوب أو الشحنة.', true);
+      assignScanQueue.push(code);
+    };
+    const processScanAssign = async (code) => {
+      const resultEl = $('#scanAssignResult');
       if (scanSession && Date.now() - scanSession.lastActivity > SESSION_IDLE_MS) endScanSession('انتهت جلسة الإسناد بعد 10 دقائق بلا نشاط؛ امسح كود المندوب لبدء جلسة جديدة.');
       const courierMatch = code.match(/^C-(\d+)$/i);
       if (courierMatch) {
@@ -3398,8 +3432,7 @@ function bindEvents() {
         setScanSession(c);
         beep(true); if (switched) setTimeout(() => beep(true), 140);
         resultEl.textContent = (switched ? 'بُدّلت الجلسة إلى المندوب ' : 'بدأت جلسة إسناد للمندوب ') + scanSession.name + '. امسح الشحنات الآن.';
-        $('#scanAssignCode').value = '';
-        $('#scanAssignCode').focus();
+                $('#scanAssignCode').focus();
         return;
       }
       /* مسح شحنة بلا جلسة نشطة خطأ واضح؛ لا إسناد لاختيار قائمة غير مقصود. */
@@ -3412,8 +3445,7 @@ function bindEvents() {
           if (r.custody_conflict && r.requires_transfer_confirmation) {
             beep(false);
             resultEl.textContent = r.message;
-            $('#scanAssignCode').value = '';
-            await confirmAction('نقل عهدة بين مناديب', '<p>' + esc(r.message) + '</p><p>تأكيد النقل ينقل الطرد والمسؤولية إلى المندوب المختار فورًا ويُسجل في التدقيق.</p>', 'تأكيد نقل العهدة', async () => {
+                        await confirmAction('نقل عهدة بين مناديب', '<p>' + esc(r.message) + '</p><p>تأكيد النقل ينقل الطرد والمسؤولية إلى المندوب المختار فورًا ويُسجل في التدقيق.</p>', 'تأكيد نقل العهدة', async () => {
               const r2 = await ApiClient.post('/api/couriers/scan-assign', { courier_user_id: courierId, session_courier_user_id: courierId, code, confirm_transfer: true });
               scanSession.count += 1;
               renderScanSession();
@@ -3428,23 +3460,20 @@ function bindEvents() {
           if (r.custody_conflict) {
             beep(false);
             resultEl.textContent = r.message;
-            $('#scanAssignCode').value = '';
-            $('#scanAssignCode').focus();
+                        $('#scanAssignCode').focus();
             return;
           }
           if (r.partial) {
             beep(false);
             resultEl.textContent = r.message;
-            $('#scanAssignCode').value = '';
-            $('#scanAssignCode').focus();
+                        $('#scanAssignCode').focus();
             return;
           }
           scanSession.count += 1;
           renderScanSession();
           beep(true);
           resultEl.textContent = 'أُسندت ' + r.code + ' لقسم المندوب في رحلة ' + r.trip_id + (r.created_trip ? ' (فُتحت رحلة اليوم)' : '') + '.';
-          $('#scanAssignCode').value = '';
-          await load();
+                    await load();
           renderScanSession();
           $('#scanAssignCode').focus();
         }, { loadingText: 'جاري الإسناد…' });
@@ -3553,7 +3582,7 @@ function bindEvents() {
     const warehouseView = $('#warehouseView') || scanInput.closest('section');
     if (warehouseView) warehouseView.addEventListener('pointerdown', primeAudio);
     scanInput.addEventListener('keydown', e => {
-      if (e.key === 'Enter') { e.preventDefault(); const code = scanInput.value.trim(); if (code) scanReceive(code); }
+      if (e.key === 'Enter') { e.preventDefault(); const code = scanInput.value.trim(); scanInput.value = ''; if (code) scanReceive(code); }
     });
     scanInput.addEventListener('blur', e => {
       if (currentRoute !== 'warehouse' || isInteractiveElement(e.relatedTarget)) return;

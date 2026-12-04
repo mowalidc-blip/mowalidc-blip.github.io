@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>سيستم شركة شحن</title>
-<link rel="stylesheet" href="assets/styles.css?v=20">
+<link rel="stylesheet" href="assets/styles.css?v=21">
 </head>
 <body>
 <div id="globalProgress" class="global-progress" aria-hidden="true"><span></span></div>
@@ -328,6 +328,7 @@
             <select id="returnSessionCourier" aria-label="جلسة رجوع مندوب"><option value="">امسح كود المندوب لفتح جلسة الرجوع</option><option value="general">استلام من غير مندوب (راسل / مكتب)</option></select>
           </div>
           <p id="returnSessionStatus" class="scan-result" aria-live="polite">امسح كود المندوب لفتح جلسة الرجوع قبل مسح طروده الراجعة.</p>
+          <div id="returnSessionProgress" aria-live="polite"></div>
           <p id="locationSession" class="scan-result" aria-live="polite">جلسة مكان: تلقائي — العادي على رف فرز منطقته، والمرتجع/اللاغي على رف راسله، والمؤجل على رف تاريخه.</p>
           <p id="scanResult" class="scan-result" aria-live="polite"></p>
           <div id="scanNext" class="import-next"></div>
@@ -536,7 +537,7 @@
 </div>
 
 <div id="printArea" class="print-area" aria-hidden="true"></div>
-<script src="assets/calc.js?v=20"></script>
-<script src="assets/app.js?v=20"></script>
+<script src="assets/calc.js?v=21"></script>
+<script src="assets/app.js?v=21"></script>
 </body>
 </html>

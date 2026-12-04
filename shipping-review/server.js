@@ -43,20 +43,31 @@ function parcelShortageMessage(shortages) {
   const codes = (shortages || []).map(s => s.order_code || s.order_id).join(', ');
   return 'المندوب عليه عجز طرد ' + codes + ' — راجع المكتب';
 }
-function normalizeExternalBarcode(raw) { return String(raw || '').trim(); }
+function normalizeExternalBarcode(raw) { return C.normalizeScanInput(String(raw || '').trim()).trim(); }
 function externalBarcodeFormatError(code) {
   if (!code) return '';
   if (/^ord-\d+$/i.test(code)) return 'هذا الكود محجوز لمرجع المزامنة الداخلي؛ استخدم باركود شركة مختلفًا.';
-  if (/^LOC-/i.test(code) || /^C-\d+$/i.test(code)) return 'هذا الكود محجوز لأكواد الأماكن/المناديب؛ استخدم باركود شركة مختلفًا.';
+  if (/^LOC-/i.test(code) || /^C-/i.test(code)) return 'هذا الكود محجوز لأكواد الأماكن/المناديب؛ استخدم باركود شركة مختلفًا.';
   if (code.length > 80) return 'باركود الشركة طويل جدًا.';
   return '';
 }
-async function externalBarcodeError(code, selfId) {
+/* شحنة «نشطة» لأغراض تكرار الباركود الخارجي: لم تُسوَّ ولم تُقفل عهدتها ولم
+   تُسلَّم للراسل؛ المنتهية/المسوّاة لا تمنع إعادة استخدام ملصقها. */
+const ACTIVE_BARCODE_SQL = "settled=0 AND custody_status<>'closed' AND COALESCE(handed_to_sender_at,'')=''";
+async function externalBarcodeError(code, selfId, piecesCount) {
   const formatError = externalBarcodeFormatError(code);
   if (formatError) return formatError;
   if (!code) return '';
-  const used = await DB.get('SELECT id,code FROM orders WHERE external_ref=? AND id<>?', [code, selfId || 0]);
-  if (used) return 'الباركود مستخدم لشحنة أخرى (' + used.code + ')؛ لا يمكن ربطه مرتين.';
+  /* الباركود الخارجي ملصق واحد للشحنة كلها؛ لا يصلح لعدّ القطع، فلا يُربط
+     بشحنة متعددة القطع حتى لا تُحتسب كاملة بمسحة واحدة. */
+  let pieces = piecesCount;
+  if (pieces === undefined && selfId) {
+    const self = await DB.get('SELECT pieces_count FROM orders WHERE id=?', [selfId]);
+    pieces = self ? self.pieces_count : 1;
+  }
+  if (Math.max(1, Number(pieces) || 1) > 1) return 'الشحنة متعددة القطع؛ الباركود الخارجي لا يُربط بها — استخدم ملصق كل قطعة داخليًا.';
+  const used = await DB.get('SELECT id,code FROM orders WHERE external_ref=? AND id<>? AND ' + ACTIVE_BARCODE_SQL + ' ORDER BY id DESC LIMIT 1', [code, selfId || 0]);
+  if (used) return 'الباركود مستخدم لشحنة نشطة أخرى (' + used.code + ')؛ لا يمكن ربطه مرتين.';
   const codeOwner = await DB.get('SELECT id,code,pieces_count FROM orders WHERE code=?', [code]);
   if (codeOwner && Number(codeOwner.id) !== Number(selfId || 0)) return 'الباركود يطابق كود شحنة قائمة (' + codeOwner.code + ')؛ استخدم ملصقًا مختلفًا.';
   const m = code.match(/^(.*)-(\d+)$/);
@@ -688,6 +699,26 @@ function returnSessionMatches(session, sectionInfo) {
 function hasCourierCustody(o, sectionInfo) {
   return !!(o && o.custody_status === 'with_courier' && sectionInfo && sectionInfo.courier_user_id);
 }
+/* تقدم جلسة الرجوع حيًا: ما يلزم رجوعه فعليًا من قسم المندوب النشط هو غير
+   المسلّم المسجل رجوعه/تأجيله/إلغاؤه (وما يماثله في منطق الإقفال: جزئي وتهرب
+   وبديل طرد مقابل طرد) ولم يُستلم بالمخزن بعد، مع عدّ القطع الناقصة. */
+async function returnSessionProgress(courierUserId) {
+  const courier = await DB.get("SELECT id,name FROM users WHERE id=? AND role='courier'", [courierUserId]);
+  if (!courier) return null;
+  const rows = await DB.all(`SELECT o.*, tc.status section_status FROM trip_orders t
+    JOIN trip_couriers tc ON tc.id=t.trip_courier_id JOIN orders o ON o.id=t.order_id
+    WHERE tc.courier_user_id=? AND tc.status IN ('active','awaiting_close') AND COALESCE(t.result_status,'')<>'transferred_out'
+    ORDER BY o.id`, [courierUserId]);
+  const expected = rows.filter(o => WAREHOUSE_RETURN_STATUSES.includes(o.status) || (o.status === 'delivered' && o.is_exchange && !o.exchange_received));
+  const missing = [];
+  for (const o of expected) {
+    const total = piecesTotalOf(o);
+    const returnedPieces = total > 1 ? await pieceScanCount(o.id, 'return') : (o.warehouse_received ? 1 : 0);
+    const received = !isWarehousePending(o, o.section_status) && returnedPieces >= total;
+    if (!received) missing.push({ id: o.id, code: o.code, status: o.status, pieces_total: total, pieces_returned: Math.min(returnedPieces, total), pieces_missing: Math.max(0, total - returnedPieces) });
+  }
+  return { courier_user_id: courier.id, courier_name: courier.name, expected_total: expected.length, returned_count: expected.length - missing.length, missing };
+}
 async function markCustodyConflict(user, o, sectionInfo) {
   const problem = await problemWarehouseLocation();
   const courierName = sectionInfo.courier_name || await courierNameById(sectionInfo.courier_user_id);
@@ -935,7 +966,7 @@ async function resolveParcelShortagesForOrder(orderId, user, resolution) {
 /* قائمة أكواد ملصوقة: مسافات أو فواصل أو أسطر، بلا تكرار داخلي. */
 function parseCodeList(input) {
   const raw = Array.isArray(input) ? input.join('\n') : String(input || '');
-  return [...new Set(raw.split(/[\s,;،]+/).map(s => s.trim()).filter(Boolean))].slice(0, 2000);
+  return [...new Set(raw.split(/[\s,;،]+/).map(s => C.normalizeScanInput(s.trim()).trim()).filter(Boolean))].slice(0, 2000);
 }
 async function setCustodyBulk(ids, status, extraSql, extraParams) {
   const list = [...new Set((ids || []).map(Number).filter(n => Number.isFinite(n) && n > 0))];
@@ -1376,10 +1407,11 @@ async function assignOrder(tid, oid) { return (await assignOrdersBatch(tid, [oid
 /* بوليصة لكل قطعة تحمل code-i؛ المسح يطبّع اللاحقة لكود الشحنة الأساسي.
    التطابق التام أولًا حتى لا تُبتلع أكواد أساسية تنتهي برقم. */
 async function findOrderByScannedCode(code) {
-  const scanned = String(code || '').trim();
+  const scanned = C.normalizeScanInput(String(code || '').trim()).trim();
   const exact = await DB.get('SELECT * FROM orders WHERE code=?', [scanned]);
   if (exact) return exact;
-  const external = await DB.get("SELECT * FROM orders WHERE external_ref=? AND external_ref<>''", [scanned]);
+  /* عند تكرار تاريخي للباركود الخارجي تُفضَّل الشحنة النشطة حتى لا يلتبس المسح. */
+  const external = await DB.get("SELECT * FROM orders WHERE external_ref=? AND external_ref<>'' ORDER BY CASE WHEN " + ACTIVE_BARCODE_SQL + ' THEN 0 ELSE 1 END, id DESC LIMIT 1', [scanned]);
   if (external) return external;
   const m = scanned.match(/^(.*)-(\d+)$/);
   if (!m) return null;
@@ -1390,11 +1422,11 @@ async function findOrderByScannedCode(code) {
 }
 async function ordersByScannedCodes(codes) {
   const map = new Map();
-  const list = [...new Set((codes || []).map(c => String(c).trim()).filter(Boolean))];
+  const list = [...new Set((codes || []).map(c => C.normalizeScanInput(String(c).trim()).trim()).filter(Boolean))];
   for (let i = 0; i < list.length; i += 400) {
     const chunk = list.slice(i, i + 400);
     (await DB.all('SELECT * FROM orders WHERE code IN (' + placeholders(chunk.length) + ')', chunk)).forEach(r => map.set(String(r.code), r));
-    (await DB.all("SELECT * FROM orders WHERE external_ref IN (" + placeholders(chunk.length) + ") AND external_ref<>''", chunk)).forEach(r => { if (!map.has(String(r.external_ref))) map.set(String(r.external_ref), r); });
+    (await DB.all("SELECT * FROM orders WHERE external_ref IN (" + placeholders(chunk.length) + ") AND external_ref<>'' ORDER BY CASE WHEN " + ACTIVE_BARCODE_SQL + ' THEN 0 ELSE 1 END, id DESC', chunk)).forEach(r => { if (!map.has(String(r.external_ref))) map.set(String(r.external_ref), r); });
   }
   const missing = list.filter(c => !map.has(c));
   const bases = [...new Set(missing.map(c => (c.match(/^(.*)-(\d+)$/) || [])[1]).filter(Boolean))];
@@ -1415,10 +1447,11 @@ async function ordersByScannedCodes(codes) {
 function piecesTotalOf(o) { return Math.max(1, Number(o && o.pieces_count) || 1); }
 function scannedPieceIndex(code, order) {
   if (!order) return null;
-  const c = String(code || '').trim();
+  const c = C.normalizeScanInput(String(code || '').trim()).trim();
   if (c === order.code || (order.external_ref && c === order.external_ref)) return piecesTotalOf(order) > 1 ? null : 1;
+  /* لاحقة قطعة على الباركود الخارجي لا تُحتسب قطعة؛ عدّ القطع بملصقاتها الداخلية فقط. */
   const m = c.match(/^(.*)-(\d+)$/);
-  if (!m || (m[1] !== order.code && m[1] !== order.external_ref)) return null;
+  if (!m || m[1] !== order.code) return null;
   const idx = Number(m[2]);
   return idx >= 1 && idx <= piecesTotalOf(order) ? idx : null;
 }
@@ -1798,7 +1831,7 @@ async function applyOfficeOrderCreate(user, payload) {
   const needsReview = codParsed.state === 'missing' ? 1 : 0;
   const externalRef = normalizeExternalBarcode(payload.external_ref);
   if (externalRef && externalRef === code) return { status: 'conflict', reason: 'باركود الشركة يطابق كود الشحنة؛ استخدم ملصقًا مختلفًا.' };
-  const barcodeError = await externalBarcodeError(externalRef, 0);
+  const barcodeError = await externalBarcodeError(externalRef, 0, Math.max(1, Math.floor(C.num(payload.pieces_count)) || 1));
   if (barcodeError) return { status: 'conflict', reason: barcodeError };
   const id = await DB.insertId('INSERT INTO orders(code,merchant_id,customer_name,phone,address,area_id,cod_amount,multiplier,extra_bearer,frozen_courier_fee_base,frozen_company_profit_base,frozen_courier_fee,frozen_office_service,frozen_company_profit,is_exchange,allow_open,custody_status,custody_since,notes,order_photo_name,pieces_count,sender_order_ref,phone2,content_desc,prepaid,needs_review,external_ref) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
     [code, payload.merchant_id || null, payload.customer_name || '', phoneCheck.phone, payload.address || '', payload.area_id || null, codParsed.cod, multiplier, extraBearer, frozen.frozen_courier_fee_base, frozen.frozen_company_profit_base, frozen.frozen_courier_fee, frozen.frozen_office_service, frozen.frozen_company_profit, payload.is_exchange ? 1 : 0, payload.allow_open ? 1 : 0, 'awaiting_pickup', custodySqlStamp(), String(payload.notes || ''), photoName, Math.max(1, Math.floor(C.num(payload.pieces_count)) || 1), String(payload.sender_order_ref || '').trim(), phone2Check.phone, String(payload.content_desc || '').trim(), codParsed.prepaid, needsReview, externalRef]);
@@ -2838,6 +2871,16 @@ async function api(req, res, url) {
     return send(res, 200, { ok: true, warehouse_location: locationView(await DB.get('SELECT * FROM warehouse_locations WHERE id=?', [loc.id])) });
   }
 
+  /* تقدم جلسة الرجوع: اسم المندوب وعدّاد «رجّع X من Y» وقائمة الناقص حيًا. */
+  if (p === '/api/warehouse/return-session-progress' && req.method === 'GET') {
+    if (!requireRole(res, user, ['warehouse', 'office', 'manager'])) return;
+    const courierId = Number(url.searchParams.get('courier_user_id') || 0);
+    if (!courierId) return err(res, 400, 'حدد المندوب أولًا.');
+    const progress = await returnSessionProgress(courierId);
+    if (!progress) return err(res, 404, 'مندوب غير موجود.');
+    return send(res, 200, { ok: true, ...progress });
+  }
+
   /* «دوّر على أوردر»: بحث سريع يعرض العهدة والمكان وآخر مسح فورًا. مسح كود دقيق
      يُعد مسحًا فعليًا فيزيل «مش لاقيه»؛ البحث بالهاتف/الاسم لا يغيّر شيئًا. */
   if (p === '/api/warehouse/lookup' && req.method === 'GET') {
@@ -2903,7 +2946,7 @@ async function api(req, res, url) {
     const releaseCustody = await acquireCustodyLock();
     try {
     const mode = b.mode === 'intake' ? 'intake' : b.mode === 'return' ? 'return' : 'auto';
-    const codes = (Array.isArray(b.codes) ? b.codes.join('\n') : String(b.codes || b.code || '')).split(/[\s,;،]+/).map(s => s.trim()).filter(Boolean).slice(0, 2000);
+    const codes = (Array.isArray(b.codes) ? b.codes.join('\n') : String(b.codes || b.code || '')).split(/[\s,;،]+/).map(s => C.normalizeScanInput(s.trim()).trim()).filter(Boolean).slice(0, 2000);
     const ids = Array.isArray(b.order_ids) ? b.order_ids.map(Number).filter(n => Number.isFinite(n) && n > 0) : [];
     if (!codes.length && !ids.length) return err(res, 400, 'اكتب كود شحنة واحدًا على الأقل أو الصق قائمة أكواد.');
     const locInput = await resolveWarehouseLocationInput(b);
@@ -2934,7 +2977,11 @@ async function api(req, res, url) {
     const classify = async (key, o, pieceIndex, viaId) => {
       if (!o) { results.push({ key, result: 'error', message: UNKNOWN_SCAN_MESSAGE }); return; }
       if (o.settled && o.custody_status === 'closed') { results.push({ key, code: o.code, result: 'error', message: 'الشحنة مقفولة ومُسوّاة.' }); return; }
-      if (!viaId && pieceIndex == null) { results.push({ key, code: o.code, result: 'error', message: 'الشحنة متعددة القطع؛ امسح كل قطعة على حدة (' + o.code + '-1 … ' + o.code + '-' + piecesTotalOf(o) + ').' }); return; }
+      if (!viaId && pieceIndex == null) {
+        const viaExternal = o.external_ref && (key === o.external_ref || String(key).startsWith(o.external_ref + '-'));
+        results.push({ key, code: o.code, result: 'error', message: viaExternal ? 'الباركود الخارجي لا يُحتسب لشحنة متعددة القطع؛ امسح ملصق كل قطعة داخليًا (' + o.code + '-1 … ' + o.code + '-' + piecesTotalOf(o) + ').' : 'الشحنة متعددة القطع؛ امسح كل قطعة على حدة (' + o.code + '-1 … ' + o.code + '-' + piecesTotalOf(o) + ').' });
+        return;
+      }
       const isIntake = o.custody_status === 'awaiting_pickup';
       const sectionInfo = sectionByOrder.get(Number(o.id));
       const isReturn = isWarehousePending(o, sectionInfo && sectionInfo.section_status);
@@ -3089,7 +3136,11 @@ async function api(req, res, url) {
     const classifyReceipt = async (key, o, pieceIndex, viaId) => {
       if (!o) { results.push({ key, result: 'error', message: 'كود غير موجود في النظام.' }); return; }
       if (Number(o.merchant_id || 0) !== merchantId) { results.push({ key, code: o.code, result: 'error', message: 'الشحنة ليست لهذا الراسل.' }); return; }
-      if (!viaId && pieceIndex == null) { results.push({ key, code: o.code, result: 'error', message: 'الشحنة متعددة القطع؛ امسح كل قطعة على حدة (' + o.code + '-1 … ' + o.code + '-' + piecesTotalOf(o) + ').' }); return; }
+      if (!viaId && pieceIndex == null) {
+        const viaExternal = o.external_ref && (key === o.external_ref || String(key).startsWith(o.external_ref + '-'));
+        results.push({ key, code: o.code, result: 'error', message: viaExternal ? 'الباركود الخارجي لا يُحتسب لشحنة متعددة القطع؛ امسح ملصق كل قطعة داخليًا (' + o.code + '-1 … ' + o.code + '-' + piecesTotalOf(o) + ').' : 'الشحنة متعددة القطع؛ امسح كل قطعة على حدة (' + o.code + '-1 … ' + o.code + '-' + piecesTotalOf(o) + ').' });
+        return;
+      }
       if (o.custody_status === 'awaiting_pickup') {
         const progress = viaId
           ? (piecesTotalOf(o) > 1 ? await recordPieceScans(o, 'intake', [], user.id) : await recordAllPieceScans(o, 'intake', user.id))
@@ -3504,8 +3555,6 @@ async function api(req, res, url) {
     const intl = egyptWhatsAppNumber(phoneRaw);
     if (!intl) return err(res, 400, target === 'customer' ? 'لا يوجد رقم هاتف مصري صالح للعميل لإرسال واتساب.' : 'لا يوجد رقم هاتف مصري صالح للراسل لإرسال واتساب؛ حدّث رقم الراسل أولًا.');
     const evasion = await DB.get('SELECT * FROM evasion_requests WHERE order_id=? ORDER BY id DESC LIMIT 1', [oid]);
-    const link = (await warehouseSectionStatuses([oid])).get(oid);
-    const courierName = link && link.courier_name ? link.courier_name : '';
     const statusTime = cairoDateTimeText(raw.status_reason_at || raw.updated_at || raw.created_at);
     const reason = raw.status_reason_code ? ('السبب: ' + (C.statusReasonLabel(raw.status_reason_code) || raw.status_reason_code) + (raw.status_reason_note ? ' — ' + raw.status_reason_note : '')) : '';
     const shortAddress = String(raw.address || '').slice(0, 80);
@@ -3517,7 +3566,7 @@ async function api(req, res, url) {
       'المنطقة: ' + (area ? area.name : '—') + (shortAddress ? ' — العنوان: ' + shortAddress : ''),
       'مبلغ التحصيل: ' + (raw.prepaid ? 'مدفوع مسبقًا' : C.round2(C.num(raw.cod_amount)) + ' جنيه'),
       ...(statusTime ? ['وقت الحالة: ' + statusTime + ' بتوقيت القاهرة'] : []),
-      ...(courierName ? ['المندوب: ' + courierName] : [])
+      ...(raw.status === 'postponed' && raw.postpone_until ? ['مؤجلة حتى: ' + raw.postpone_until] : [])
     ];
     const message = lines.join('\n');
     const waUrl = 'https://wa.me/' + intl + '?text=' + encodeURIComponent(message);
@@ -3564,7 +3613,7 @@ async function api(req, res, url) {
     if (await DB.get('SELECT id FROM orders WHERE code=?', [code])) return err(res, 400, 'كود الشحنة مكرر: ' + code);
     const externalRef = normalizeExternalBarcode(b.external_ref);
     if (externalRef && externalRef === code) return err(res, 400, 'باركود الشركة يطابق كود الشحنة؛ استخدم ملصقًا مختلفًا.');
-    const barcodeError = await externalBarcodeError(externalRef, 0);
+    const barcodeError = await externalBarcodeError(externalRef, 0, Math.max(1, Math.floor(C.num(b.pieces_count)) || 1));
     if (barcodeError) return err(res, 400, barcodeError);
     const area = b.area_id ? await DB.get('SELECT * FROM areas WHERE id=?', [b.area_id]) : null;
     const multiplier = C.num(b.multiplier) || 1;
@@ -3931,8 +3980,9 @@ async function api(req, res, url) {
         ? C.freezeFromArea({ multiplier: newMultiplier, extraBearer: newBearer }, await resolvePricing(newMerchantId, newAreaId ? await DB.get('SELECT * FROM areas WHERE id=?', [newAreaId]) : null))
         : { frozen_courier_fee_base: raw.frozen_courier_fee_base, frozen_company_profit_base: raw.frozen_company_profit_base, frozen_courier_fee: raw.frozen_courier_fee, frozen_office_service: raw.frozen_office_service, frozen_company_profit: raw.frozen_company_profit };
       const newExternalRef = b.external_ref !== undefined ? normalizeExternalBarcode(b.external_ref) : (raw.external_ref || '');
-      if (b.external_ref !== undefined) {
-        const barcodeError = await externalBarcodeError(newExternalRef, oid);
+      const newPiecesCount = b.pieces_count !== undefined ? Math.max(1, Math.floor(C.num(b.pieces_count)) || 1) : Math.max(1, Number(raw.pieces_count) || 1);
+      if (newExternalRef && (b.external_ref !== undefined || b.pieces_count !== undefined)) {
+        const barcodeError = await externalBarcodeError(newExternalRef, oid, newPiecesCount);
         if (barcodeError) return err(res, 400, barcodeError);
       }
       const beforeEdit = { merchant_id: raw.merchant_id, customer_name: raw.customer_name, phone: raw.phone, address: raw.address, notes: raw.notes || '', area_id: raw.area_id, cod_amount: raw.cod_amount, multiplier: raw.multiplier, extra_bearer: raw.extra_bearer, external_ref: raw.external_ref || '', version: raw.version };

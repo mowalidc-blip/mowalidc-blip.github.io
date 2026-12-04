@@ -566,6 +566,52 @@
     return String(lastCode).trim() === c && (now - lastAt) < (windowMs || 2000) && (now - lastAt) >= 0;
   }
 
+  /* توافق الاسكانر مع كيبورد ويندوز العربي: الاسكانر يرسل ضربات مفاتيح،
+     فإذا كان تخطيط الكيبورد عربيًا وصل الكود اللاتيني حروفًا عربية على نفس
+     المفاتيح. نحوّل كل حرف عربي إلى الحرف اللاتيني على مفتاحه (تخطيط عربي
+     101)، والأرقام العربية ٠-٩ والفارسية ۰-۹ إلى 0-9، والتطويل ـ إلى -.
+     تُستخدم في حقول المسح فقط؛ النصوص العربية الحرة لا تُحوَّل. */
+  var ARABIC_LAYOUT_SEQUENCES = { 'لا': 'B', 'لأ': 'G', 'لإ': 'T', 'لآ': 'B' };
+  var ARABIC_LAYOUT_MAP = {
+    'ض': 'Q', 'ص': 'W', 'ث': 'E', 'ق': 'R', 'ف': 'T', 'غ': 'Y', 'ع': 'U', 'ه': 'I', 'خ': 'O', 'ح': 'P',
+    'ش': 'A', 'س': 'S', 'ي': 'D', 'ب': 'F', 'ل': 'G', 'ا': 'H', 'ت': 'J', 'ن': 'K', 'م': 'L',
+    'ئ': 'Z', 'ء': 'X', 'ؤ': 'C', 'ر': 'V', 'ى': 'N', 'ة': 'M',
+    'ذ': '`', 'ج': '[', 'د': ']', 'ك': ';', 'ط': "'", 'و': ',', 'ز': '.', 'ظ': '/',
+    'َ': 'Q', 'ً': 'W', 'ُ': 'E', 'ٌ': 'R', 'إ': 'Y', '÷': 'I', '×': 'O', '؛': 'P',
+    'ِ': 'A', 'ّ': 'S', 'أ': 'H', 'ْ': 'X', 'آ': 'N', '،': ',', '؟': '/',
+    'ـ': '-'
+  };
+  function normalizeScanInput(raw) {
+    var s = String(raw == null ? '' : raw);
+    var out = '';
+    for (var i = 0; i < s.length; i++) {
+      var pair = s.slice(i, i + 2);
+      if (ARABIC_LAYOUT_SEQUENCES[pair]) { out += ARABIC_LAYOUT_SEQUENCES[pair]; i++; continue; }
+      var ch = s[i];
+      var code = ch.charCodeAt(0);
+      if (code >= 0x0660 && code <= 0x0669) { out += String(code - 0x0660); continue; }
+      if (code >= 0x06F0 && code <= 0x06F9) { out += String(code - 0x06F0); continue; }
+      out += ARABIC_LAYOUT_MAP[ch] || ch;
+    }
+    return out;
+  }
+
+  /* طابور مسح متتالٍ: كل مسح يُلتقط فورًا ويدخل الطابور، ويُعالج بالتتابع
+     دون فقد أو دمج؛ لكل مسح نتيجته المستقلة وخطأ مسح لا يوقف ما بعده. */
+  function createScanQueue(handler) {
+    var chain = Promise.resolve();
+    var pending = 0;
+    return {
+      push: function (item) {
+        pending++;
+        var run = chain.then(function () { return handler(item); });
+        chain = run.then(function () { pending--; }, function () { pending--; });
+        return run;
+      },
+      size: function () { return pending; }
+    };
+  }
+
   /* لقطة تجميد: تُنسخ أسعار المنطقة الحالية إلى الشحنة (أساس + قيم نهائية بالمعامل ومتحمل الزيادة).
      تُستدعى لحظة الإنشاء وعند تعديل منطقة الشحنة/معاملها/متحمل الزيادة فقط. */
   function freezeFromArea(order, area) {
@@ -674,7 +720,7 @@
   var api = {
     STATUSES: STATUSES, STATUS_REASONS: STATUS_REASONS, POSTPONE_REASONS: POSTPONE_REASONS, RETURN_REASONS: RETURN_REASONS, RETURN_CONVERSION_REASONS: RETURN_CONVERSION_REASONS, reasonsForStatus: reasonsForStatus, statusReasonLabel: statusReasonLabel, validateStatusReason: validateStatusReason, validateReturnConversionReason: validateReturnConversionReason,
     ROLES: ROLES, num: num, round2: round2, normalizePhone: normalizePhone,
-    shouldIgnoreScan: shouldIgnoreScan, freezeFromArea: freezeFromArea, effectiveAreaPricing: effectiveAreaPricing,
+    shouldIgnoreScan: shouldIgnoreScan, normalizeScanInput: normalizeScanInput, createScanQueue: createScanQueue, freezeFromArea: freezeFromArea, effectiveAreaPricing: effectiveAreaPricing,
     code128Values: code128Values, code128Modules: code128Modules, code128Svg: code128Svg,
     computeOrderMoney: computeOrderMoney, isParcelAccounted: isParcelAccounted, warehouseParcels: warehouseParcels,
     tripClosing: tripClosing, markTripEditedAfterClose: markTripEditedAfterClose, tripEditBadge: tripEditBadge,
