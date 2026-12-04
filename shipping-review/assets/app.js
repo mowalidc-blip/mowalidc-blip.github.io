@@ -27,7 +27,11 @@ const ACTION_LABELS = {
   'merchant.create': 'إنشاء راسل', 'merchant.update': 'تعديل بيانات راسل', 'merchant.settle': 'تسوية حساب راسل', 'merchant.payout': 'صرف مستحقات راسل',
   'sync.order_status': 'مزامنة حالة شحنة', 'sync.order_partial': 'مزامنة تسليم جزئي', 'sync.evasion_create': 'مزامنة طلب تهرب',
   'sync.order_create': 'مزامنة إنشاء شحنة', 'sync.warehouse_receive': 'مزامنة استلام مخزن', 'sync.trip_request_close': 'مزامنة طلب تقفيلة',
-  'sync.exception_resolve': 'حسم استثناء مزامنة', 'backup.create': 'إنشاء نسخة احتياطية', 'backup.download': 'تنزيل نسخة احتياطية'
+  'sync.exception_resolve': 'حسم استثناء مزامنة', 'backup.create': 'إنشاء نسخة احتياطية', 'backup.download': 'تنزيل نسخة احتياطية',
+  'order.not_found': 'تعليم طرد غير موجود فعليًا', 'order.not_found_cleared': 'إلغاء علامة غير موجود بالمسح', 'order.custody_conflict': 'تعارض عهدة بالمخزن',
+  'order.register_in_warehouse': 'تسجيل وجود طرد بالمخزن', 'parcel_shortage.recorded': 'تسجيل عجز طرد', 'parcel_shortage.resolved': 'حسم عجز طرد',
+  'custody_transfer.requested': 'طلب نقل عهدة بالمسح', 'custody_transfer.approved': 'موافقة نقل عهدة', 'custody_transfer.rejected': 'رفض نقل عهدة',
+  'warehouse_location.create': 'إضافة مكان مخزن', 'warehouse_location.update': 'تعديل مكان مخزن', 'courier.scan_assign_transfer': 'نقل عهدة بإسناد بالاسكان'
 };
 const ENTITY_LABELS = { order: 'شحنة', trip: 'رحلة', user: 'مستخدم', merchant: 'راسل', area: 'منطقة', evasion: 'طلب تهرب', settings: 'إعدادات', sync_exception: 'استثناء مزامنة', backup: 'نسخة احتياطية' };
 const ROUTES = {
@@ -56,7 +60,10 @@ let orderTotal = 0;
 let orderHasMore = false;
 let whReturns = [];
 let whIntake = [];
+let whStored = [];
 let whAlerts = null;
+let warehouseSessionLocation = null;
+let warehouseLookupResults = [];
 let whReturnsCursor = null;
 let whIntakeCursor = null;
 let whReturnsTotal = 0;
@@ -514,14 +521,16 @@ async function loadRouteData(route) {
       S.couriersBoard = r.couriers || [];
       S.couriersBoardDate = r.date || '';
     } else if (route === 'warehouse') {
-      const [ret, intk] = await Promise.all([
+      const [ret, intk, stored] = await Promise.all([
         ApiClient.get('/api/warehouse/queue?mode=returns&limit=50'),
-        ApiClient.get('/api/warehouse/queue?mode=intake&limit=50')
+        ApiClient.get('/api/warehouse/queue?mode=intake&limit=50'),
+        ApiClient.get('/api/warehouse/queue?mode=in_warehouse&limit=100')
       ]);
       whReturns = ret.orders || []; whReturnsCursor = ret.next_cursor; whReturnsTotal = ret.total || whReturns.length;
       whIntake = intk.orders || []; whIntakeCursor = intk.next_cursor; whIntakeTotal = intk.total || whIntake.length;
-      whAlerts = ret.alerts || intk.alerts || null;
-      S.orders = whReturns.concat(whIntake);
+      whStored = stored.orders || [];
+      whAlerts = ret.alerts || intk.alerts || stored.alerts || null;
+      S.orders = whReturns.concat(whIntake, whStored);
       rebuildIndexes();
     } else if (route === 'followup') {
       const r = await ApiClient.get('/api/followup?tab=' + encodeURIComponent(followupTab) + '&limit=50');
@@ -538,6 +547,7 @@ async function loadRouteData(route) {
       S.orders = S.courierTrips.flatMap(t => t.orders || []);
       rebuildIndexes();
       await saveMirror();
+      try { const tr = await ApiClient.get('/api/courier/transfer-requests'); S.transferRequests = tr; } catch (e) { S.transferRequests = null; }
     } else if (route === 'settings') {
       await fetchUsers();
     }
@@ -873,11 +883,16 @@ function renderDashboard() {
   d.shortages.slice(0, 3).forEach(s => attention.push('<div class="attention-row"><span>نقص استلام من ' + esc(s.merchant_name) + ': متوقع ' + numHtml(s.expected_count) + ' واستُلم ' + numHtml(s.received_count) + '<br><small>قارن مع الشيت قبل بدء التوزيع.</small></span><button type="button" data-att-wh="1">فرز</button></div>'));
   if (d.staleRed || d.returnOverdue) attention.push('<div class="attention-row"><span>عهدة راكدة: أحمر ' + numHtml(d.staleRed) + ' — مرتجع متأخر عن 72 ساعة: ' + numHtml(d.returnOverdue) + '<br><small>شحنات لم تتحرك من مكانها منذ أكثر من 48 ساعة.</small></span><button type="button" data-att-wh="1">مراجعة</button></div>');
   if (d.exceptionsOpen) attention.push('<div class="attention-row"><span>استثناءات مزامنة مفتوحة: ' + numHtml(d.exceptionsOpen) + '<br><small>تحتاج قرار المكتب.</small></span><button type="button" data-att-ex="1">مراجعة</button></div>');
+  const bootCounts = S.counts || {};
+  if (bootCounts.not_found) attention.push('<div class="attention-row"><span>طرود معلّمة «مش لاقيه»: ' + numHtml(bootCounts.not_found) + '<br><small>ابحث عنها بالمخزن؛ أي مسح لها يلغي العلامة.</small></span><button type="button" data-att-wh="1">بحث بالمخزن</button></div>');
+  if (bootCounts.custody_conflicts) attention.push('<div class="attention-row"><span>تعارضات عهدة على رف المشاكل: ' + numHtml(bootCounts.custody_conflicts) + '<br><small>طرود بالمخزن متسجلة على مناديب وتحتاج حسم المكتب.</small></span><button type="button" data-att-wh="1">حسم</button></div>');
+  if (bootCounts.parcel_shortages) attention.push('<div class="attention-row"><span>عجز طرود مفتوح: ' + numHtml(bootCounts.parcel_shortages) + '<br><small>إسناد المناديب أصحاب العجز موقوف حتى الحسم.</small></span><button type="button" data-att-couriers="1">لوحة المناديب</button></div>');
   const dGuard = listGuardHtml('dashboard', 'جاري تحميل مهام اليوم…', 'تعذر تحميل مهام اليوم');
   $('#dashAttention').innerHTML = dGuard ? dGuard : attention.length ? attention.join('') : emptyState('لا توجد مهام عاجلة', 'لا مناديب بانتظار التقفيلة ولا طلبات تهرب معلقة ولا طرود مخزن ناقصة الآن.');
   $$('[data-att-trip]').forEach(b => b.onclick = () => { navigate('trips', { after: () => { $('#tripSelect').value = b.dataset.attTrip; showClosing($('#showClosing')); } }); });
   $$('[data-att-ev]').forEach(b => b.onclick = () => { followupTab = 'pending'; navigate('followup'); });
   $$('[data-att-wh]').forEach(b => b.onclick = () => navigate('warehouse'));
+  $$('[data-att-couriers]').forEach(b => b.onclick = () => navigate('couriers'));
   $$('[data-att-review]').forEach(b => b.onclick = () => { const f = $('#needsReviewFilter'); if (f) f.checked = true; orderPage = 1; navigate('orders', { after: () => refetchOrders() }); });
   const audit = (S.audit || []).slice(0, 6);
   $('#recentActivity').innerHTML = dGuard ? dGuard : audit.length ? audit.map(a => '<div class="audit-row"><span>' + esc(actionLabel(a.action)) + (a.reference ? ' — ' + codeHtml(a.reference) : '') + '<br><small>' + esc(a.user_name || 'النظام') + ' — ' + esc(fmtDate(a.created_at)) + ' بتوقيت القاهرة</small></span></div>').join('') : emptyState('لا حركات بعد', 'ستظهر آخر الحركات هنا بعد بدء التشغيل.');
@@ -977,6 +992,17 @@ function renderEntryData() {
   preserveSelectValue(document.querySelector('#orderForm [name=area_id]'), areaOptions);
   preserveSelectValue(document.querySelector('#priceForm [name=merchant_id]'), merchantOptions);
   preserveSelectValue(document.querySelector('#priceForm [name=area_id]'), areaOptions);
+  preserveSelectValue(document.querySelector('#locationForm [name=merchant_id]'), '<option value="">بلا راسل</option>' + merchantOptions);
+  preserveSelectValue(document.querySelector('#locationForm [name=area_id]'), '<option value="">بلا منطقة</option>' + areaOptions);
+  const locationsList = $('#locationsList');
+  if (locationsList) {
+    const kindLabels = { general: 'عام', sort: 'رف فرز منطقة', returns: 'رف مرتجعات راسل', cancelled: 'رف لاغي راسل', postponed: 'رف مؤجل بتاريخ', problems: 'رف مشاكل/مراجعة' };
+    locationsList.innerHTML = (S.warehouse_locations || []).map(loc => {
+      const scanCode = loc.scan_code || ('LOC-' + loc.code);
+      const barcode = window.ShippingCalc && ShippingCalc.code128Svg ? ShippingCalc.code128Svg(scanCode, { height: 28 }) : '';
+      return '<li><strong dir="ltr">' + esc(scanCode) + '</strong> — ' + esc(loc.name) + '<br><small>' + esc(kindLabels[loc.kind] || loc.kind || '') + (loc.merchant_id ? ' — راسل: ' + esc(merchantName(loc.merchant_id)) : '') + (loc.area_id ? ' — منطقة: ' + esc(areaName({ area_id: loc.area_id })) : '') + (loc.postpone_until ? ' — تاريخ: ' + esc(loc.postpone_until) : '') + '</small>' + (barcode ? '<br>' + barcode : '') + '</li>';
+    }).join('') || '<li>لا أماكن مخزن بعد.</li>';
+  }
   renderPricesList();
   preserveSelectValue($('#statementSender'), merchantOptions);
   preserveSelectValue($('#senderFilter'), '<option value="">كل الرواسل</option>' + merchantOptions);
@@ -1103,7 +1129,7 @@ function renderOrders() {
       '<td data-label="العميل">' + esc(o.customer_name) + '<br>' + phoneHtml(o.phone) + '</td>' +
       '<td data-label="المنطقة">' + esc(areaName(o)) + '</td>' +
       '<td data-label="قيمة التحصيل">' + moneyHtml(o.cod_amount) + '</td>' +
-      '<td data-label="الحالة">' + statusBadge(o.status) + (o.custody_label ? '<br><small>' + esc(o.custody_label) + (o.custody_alert === 'stale_red' ? ' — راكدة أكثر من 48 ساعة' : o.custody_alert === 'stale_yellow' ? ' — راكدة أكثر من 24 ساعة' : o.custody_alert === 'return_overdue' ? ' — مرتجع متأخر عن 72 ساعة' : '') + '</small>' : '') + (o.postpone_count ? '<br><small>تأجيل ' + numHtml(o.postpone_count) + ' مرة</small>' : '') + (needWh ? '<br><small class="warn">بانتظار استلام المخزن</small>' : '') + (reasonText(o) ? '<br><small><strong>' + esc(reasonText(o)) + '</strong></small>' : '') + (o.incident_type ? '<br><small>على حساب: ' + esc(INCIDENT_BEARERS[o.incident_bearer] || o.incident_bearer || '') + (o.money && o.money.compensation ? ' — تعويض ' + moneyHtml(o.money.compensation) : '') + '</small>' : '') + (o.notes ? '<br><small>ملاحظات: ' + esc(o.notes) + '</small>' : '') + (o.order_photo_path ? '<br><a href="' + esc(o.order_photo_path) + '" target="_blank" rel="noopener">صورة الأوردر</a>' : '') + '</td>' +
+      '<td data-label="الحالة">' + statusBadge(o.status) + locationBadgeHtml(o) + custodyFlagsHtml(o) + (o.custody_summary ? '<br><small>' + esc(o.custody_summary) + '</small>' : '') + (o.custody_label ? '<br><small>' + esc(o.custody_label) + (o.custody_alert === 'stale_red' ? ' — راكدة أكثر من 48 ساعة' : o.custody_alert === 'stale_yellow' ? ' — راكدة أكثر من 24 ساعة' : o.custody_alert === 'return_overdue' ? ' — مرتجع متأخر عن 72 ساعة' : '') + '</small>' : '') + (o.postpone_count ? '<br><small>تأجيل ' + numHtml(o.postpone_count) + ' مرة</small>' : '') + (needWh ? '<br><small class="warn">بانتظار استلام المخزن</small>' : '') + (reasonText(o) ? '<br><small><strong>' + esc(reasonText(o)) + '</strong></small>' : '') + (o.incident_type ? '<br><small>على حساب: ' + esc(INCIDENT_BEARERS[o.incident_bearer] || o.incident_bearer || '') + (o.money && o.money.compensation ? ' — تعويض ' + moneyHtml(o.money.compensation) : '') + '</small>' : '') + (o.notes ? '<br><small>ملاحظات: ' + esc(o.notes) + '</small>' : '') + (o.order_photo_path ? '<br><a href="' + esc(o.order_photo_path) + '" target="_blank" rel="noopener">صورة الأوردر</a>' : '') + '</td>' +
       '<td data-label="المحاولات والرحلة">' + numHtml(attempts) + (trip ? '<br><small>' + esc(tripTitle(trip)) + (trip.courier_name ? ' — ' + esc(trip.courier_name) : '') + ' — ' + esc(sectionStatusLabel(trip.section_status || trip.status)) + '</small>' : '<br><small>لا رحلة بعد</small>') + (o.delivery_channel === 'office' ? '<br><small>تسليم مكتبي</small>' : '') + '</td>' +
       '<td data-label="صافي الراسل" class="' + (o.money && o.money.merchant_net < 0 ? 'neg' : '') + '">' + moneyHtml(o.money ? o.money.merchant_net : 0) + '</td>' +
       '<td data-label="إجراءات">' +
@@ -1281,7 +1307,7 @@ async function confirmWarehouseReceipt(orderId, exchange, btn) {
   if (!o) return;
   await confirmAction('تأكيد استلام المخزن', '<p>سيُسجل استلام الطرد الخاص بالشحنة ' + codeHtml(o.code) + ' بالمخزن.</p><p>العميل: ' + esc(o.customer_name) + ' — الحالة: ' + esc(STATUSES[o.status] || '') + (exchange ? ' — طرد بديل' : '') + '</p>', 'تأكيد الاستلام', async () => {
     await withButtonLock(btn, async () => {
-      await queueEvent(newEvent('order.warehouse', o, { exchange: !!exchange }));
+      await queueEvent(newEvent('order.warehouse', o, { exchange: !!exchange, session_location_code: warehouseSessionLocation ? (warehouseSessionLocation.scan_code || ('LOC-' + warehouseSessionLocation.code)) : '' }));
       o.warehouse_received = true;
       if (exchange) o.exchange_received = true;
       o.version = (o.version || 1) + 1;
@@ -1872,9 +1898,29 @@ async function scanReceive(code) {
   lastScanAt = now;
   scanBusy = true;
   try {
-    const r = await ApiClient.post('/api/warehouse/receive-bulk', { mode: 'auto', codes: [code] });
+    if (/^LOC-/i.test(String(code || '').trim())) {
+      const locCode = String(code).replace(/^LOC-/i, '').trim().toUpperCase();
+      const loc = ((S && S.warehouse_locations) || []).find(l => String(l.code || '').toUpperCase() === locCode);
+      if (!loc) throw new Error('كود مكان غير معروف: ' + code + ' — أضفه من الإعدادات/البيانات الأساسية أولًا.');
+      warehouseSessionLocation = loc;
+      renderWarehouseLocationControls();
+      beep(660, 100);
+      if (box) box.className = 'scan-box scan-ok';
+      if (result) result.textContent = 'جلسة مكان: ' + (loc.scan_code || ('LOC-' + loc.code)) + ' — ' + loc.name + '. الطرود التالية على هذا الرف حتى مسح رف آخر.';
+      return;
+    }
+    const payload = { mode: 'auto', codes: [code] };
+    if (warehouseSessionLocation) payload.session_location_code = warehouseSessionLocation.scan_code || ('LOC-' + warehouseSessionLocation.code);
+    const retSel = $('#returnSessionCourier');
+    if (retSel && retSel.value) payload.return_courier_user_id = Number(retSel.value);
+    const r = await ApiClient.post('/api/warehouse/receive-bulk', payload);
     const item = (r.results || [])[0] || {};
-    if (item.result === 'received_intake' || item.result === 'received_return') {
+    if (item.result === 'custody_conflict') {
+      beep(220, 220);
+      if (box) box.className = 'scan-box scan-err';
+      if (result) result.textContent = 'تعارض عهدة: ' + item.code + ' — ' + item.message;
+      toast(item.message || 'تعارض عهدة: الطرد على رف المشاكل بانتظار حسم المكتب.', true);
+    } else if (item.result === 'received_intake' || item.result === 'received_return') {
       beep(880, 120);
       if (box) box.className = 'scan-box scan-ok';
       if (result) result.textContent = 'تم الاستلام: ' + item.code + ' — ' + item.message;
@@ -1926,9 +1972,46 @@ function isInteractiveElement(el) {
 function shouldFocusScan() {
   return currentRoute === 'warehouse' && !isInteractiveElement(document.activeElement);
 }
+function locationLabel(o) {
+  if (!o || !o.warehouse_location) return '';
+  const loc = o.warehouse_location;
+  return 'مكان المخزن: ' + (loc.scan_code || ('LOC-' + (loc.code || ''))) + ' — ' + (loc.name || '');
+}
+function locationBadgeHtml(o) {
+  const label = locationLabel(o);
+  return label ? '<span class="warehouse-location">' + esc(label) + '</span>' : '';
+}
+function custodyFlagsHtml(o) {
+  if (!o) return '';
+  let html = '';
+  if (o.not_found) html += '<span class="bad">مش لاقيه' + (o.not_found_by ? ' — علّمه ' + esc(o.not_found_by) : '') + (o.not_found_at ? ' — ' + esc(fmtDate(o.not_found_at)) : '') + '</span>';
+  if (o.custody_conflict) html += '<span class="bad">الأوردر ده متسجل مع المندوب ' + esc(o.custody_conflict.courier_name || '') + '</span>';
+  return html;
+}
+function renderWarehouseLocationControls() {
+  const locations = (S && S.warehouse_locations) || [];
+  const sel = $('#warehouseLocationSelect');
+  if (sel) {
+    const current = warehouseSessionLocation ? String(warehouseSessionLocation.id) : '';
+    sel.innerHTML = '<option value="">مكان تلقائي حسب نوع الطرد</option>' + locations.map(loc => '<option value="' + loc.id + '">' + esc(loc.scan_code || ('LOC-' + loc.code)) + ' — ' + esc(loc.name) + '</option>').join('');
+    sel.value = current;
+  }
+  const retSel = $('#returnSessionCourier');
+  if (retSel) {
+    const couriers = (S && S.couriers) || [];
+    const current = retSel.value || '';
+    retSel.innerHTML = '<option value="">رجوع عام — بلا جلسة مندوب</option>' + couriers.map(c => '<option value="' + c.id + '">جلسة رجوع: ' + esc(c.name) + '</option>').join('');
+    if (current) retSel.value = current;
+  }
+  const session = $('#locationSession');
+  if (session) session.textContent = warehouseSessionLocation
+    ? 'جلسة مكان: ' + (warehouseSessionLocation.scan_code || ('LOC-' + warehouseSessionLocation.code)) + ' — ' + warehouseSessionLocation.name + ' (كل الطرود التالية على هذا الرف حتى مسح رف آخر)'
+    : 'جلسة مكان: تلقائي — العادي على رف فرز منطقته، والمرتجع/اللاغي على رف راسله، والمؤجل على رف تاريخه.';
+}
 function renderWarehouse() {
   const listBox = $('#warehouseList');
   if (!listBox || !S || !['manager', 'office', 'warehouse'].includes(S.user.role)) return;
+  renderWarehouseLocationControls();
   const alertsBox = $('#warehouseAlerts');
   if (alertsBox) {
     const a = whAlerts || {};
@@ -1937,6 +2020,9 @@ function renderWarehouse() {
     if (a.stale_red) parts.push('<div class="attention-row"><span>عهدة راكدة أكثر من 48 ساعة: ' + numHtml(a.stale_red) + ' شحنة</span></div>');
     if (a.stale_yellow) parts.push('<div class="attention-row"><span>عهدة راكدة أكثر من 24 ساعة: ' + numHtml(a.stale_yellow) + ' شحنة</span></div>');
     if (a.return_overdue) parts.push('<div class="attention-row"><span>مرتجعات بالمخزن أكثر من 72 ساعة: ' + numHtml(a.return_overdue) + ' — سلّمها للراسل بإذن تسليم.</span></div>');
+    if (a.not_found) parts.push('<div class="attention-row"><span>طرود معلّمة «مش لاقيه»: ' + numHtml(a.not_found) + ' — دوّر عليها بالبحث؛ أي مسح لها يلغي العلامة.</span></div>');
+    if (a.custody_conflicts) parts.push('<div class="attention-row"><span>تعارضات عهدة على رف المشاكل: ' + numHtml(a.custody_conflicts) + ' — المكتب يحسمها بتسجيل الوجود بالمخزن.</span></div>');
+    if (a.parcel_shortages) parts.push('<div class="attention-row"><span>عجز طرود مفتوح باسم مناديب: ' + numHtml(a.parcel_shortages) + ' — الإسناد الجديد لهم موقوف حتى الحسم.</span></div>');
     alertsBox.innerHTML = parts.join('');
   }
   const postponedBox = $('#postponedReassign');
@@ -1965,26 +2051,87 @@ function renderWarehouse() {
   const intakeBox = $('#intakeList');
   if (intakeBox) {
     const intakeList = whIntake.filter(o => !q || orderSearchText(o).includes(q));
-    intakeBox.innerHTML = whGuard ? whGuard : intakeList.length ? intakeList.map(o => '<article class="warehouse-card"><h4>' + codeHtml(o.code) + ' — ' + esc(o.customer_name) + '</h4><p><span class="badge badge-neutral">' + esc(o.custody_label || 'بانتظار الاستلام من الراسل') + '</span></p><p>الراسل: ' + esc(merchantName(o.merchant_id)) + ' — المنطقة: ' + esc(areaName(o)) + '</p>' + (canReceiveWarehouse() ? '<div class="card-actions"><button type="button" class="primary big" data-intake-receive="' + esc(o.code) + '">استلام من الراسل</button></div>' : '') + '</article>').join('') : emptyState('لا شحنات بانتظار الاستلام من الرواسل', 'الشحنات المستوردة أو المسجلة حديثًا تظهر هنا حتى تُستلم بالمخزن.');
+    intakeBox.innerHTML = whGuard ? whGuard : intakeList.length ? intakeList.map(o => '<article class="warehouse-card"><h4>' + codeHtml(o.code) + ' — ' + esc(o.customer_name) + '</h4><p><span class="badge badge-neutral">' + esc(o.custody_label || 'بانتظار الاستلام من الراسل') + '</span> ' + locationBadgeHtml(o) + ' ' + custodyFlagsHtml(o) + '</p><p>الراسل: ' + esc(merchantName(o.merchant_id)) + ' — المنطقة: ' + esc(areaName(o)) + '</p>' + (canReceiveWarehouse() ? '<div class="card-actions"><button type="button" class="primary big" data-intake-receive="' + esc(o.code) + '">استلام من الراسل</button></div>' : '') + '</article>').join('') : emptyState('لا شحنات بانتظار الاستلام من الرواسل', 'الشحنات المستوردة أو المسجلة حديثًا تظهر هنا حتى تُستلم بالمخزن.');
     $$('[data-intake-receive]', intakeBox).forEach(b => b.onclick = () => scanReceive(b.dataset.intakeReceive));
   }
   listBox.innerHTML = whGuard ? whGuard : list.length ? list.map(o => {
     const cat = WAREHOUSE_CATEGORIES.find(c => c.id === warehouseCategory(o));
     return '<article class="warehouse-card"><h4>' + codeHtml(o.code) + ' — ' + esc(o.customer_name) + '</h4>' +
-      '<p>' + statusBadge(o.status) + ' <span class="badge badge-neutral">' + esc(cat ? cat.label : 'طرد') + '</span></p>' +
+      '<p>' + statusBadge(o.status) + ' <span class="badge badge-neutral">' + esc(cat ? cat.label : 'طرد') + '</span> ' + locationBadgeHtml(o) + ' ' + custodyFlagsHtml(o) + '</p>' +
       '<p>الراسل: ' + esc(merchantName(o.merchant_id)) + ' — المنطقة: ' + esc(areaName(o)) + ' — الهاتف: ' + phoneHtml(o.phone) + '</p>' +
+      '<p>العهدة: ' + esc(o.custody_summary || o.custody_label || '') + (o.last_scan_at ? ' — آخر مسح: ' + esc(o.last_scan_label || '') + ' ' + esc(fmtDate(o.last_scan_at)) + (o.last_scan_by ? ' بواسطة ' + esc(o.last_scan_by) : '') : '') + '</p>' +
       (o.status === 'partial' && o.partial_desc ? '<p>وصف الجزء الراجع: ' + esc(o.partial_desc) + '</p>' : '') +
       (o.is_exchange && o.status === 'delivered' ? '<p>المطلوب استلام الطرد البديل من العميل.</p>' : '') +
       '<p class="muted">تاريخ الشحنة: ' + esc(fmtDate(o.created_at)) + '</p>' +
       (o.status === 'withCourier' ? '<p class="warn">قسم المندوب بانتظار التقفيلة؛ سجّل حالة الشحنة أولًا ثم أكّد استلامها بالمخزن.</p>' : canReceiveWarehouse() ? '<div class="card-actions"><button type="button" class="primary big" data-wh-receive="' + o.id + '" data-ex="' + (o.is_exchange && o.status === 'delivered' ? 1 : 0) + '">تأكيد استلام الطرد</button></div>' : '<p class="muted">تأكيد الاستلام صلاحية أمين المخزن أو المدير.</p>') + '</article>';
   }).join('') : emptyState('لا توجد طرود راجعة بانتظار الاستلام', 'عند تسجيل مرتجع أو مؤجل أو باقي جزئي أو بديل ستظهر الطرود هنا لتأكيد استلامها بالمخزن.');
   $$('[data-wh-receive]', listBox).forEach(b => b.onclick = () => confirmWarehouseReceipt(Number(b.dataset.whReceive), b.dataset.ex === '1', b));
+  const storedBox = $('#warehouseStoredList');
+  if (storedBox) {
+    const storedList = whStored.filter(o => !q || orderSearchText(o).includes(q));
+    storedBox.innerHTML = whGuard ? whGuard : storedList.length ? storedList.map(o => '<article class="warehouse-card"><h4>' + codeHtml(o.code) + ' — ' + esc(o.customer_name) + '</h4><p>' + statusBadge(o.status) + ' ' + locationBadgeHtml(o) + ' ' + custodyFlagsHtml(o) + '</p><p>العهدة: ' + esc(o.custody_summary || o.custody_label || '') + ' — الراسل: ' + esc(merchantName(o.merchant_id)) + ' — المنطقة: ' + esc(areaName(o)) + '</p><p class="muted">آخر مسح: ' + (o.last_scan_at ? esc(o.last_scan_label || '') + ' — ' + esc(fmtDate(o.last_scan_at)) + (o.last_scan_by ? ' — بواسطة ' + esc(o.last_scan_by) : '') : 'لا مسح مسجل') + '</p><div class="card-actions"><button type="button" class="big" data-not-found="' + o.id + '">مش لاقيه</button></div></article>').join('') : emptyState('لا طرود مخزنة حاليًا', 'الطرود المستلمة بالمخزن تظهر هنا بمكانها الفعلي.');
+    $$('[data-not-found]', storedBox).forEach(b => b.onclick = () => markNotFound(Number(b.dataset.notFound), b));
+  }
   preserveSelectValue($('#handoverSender'), (S.merchants || []).map(m => '<option value="' + m.id + '">' + esc(m.name) + '</option>').join(''));
   preserveSelectValue($('#receiptSender'), (S.merchants || []).map(m => '<option value="' + m.id + '">' + esc(m.name) + '</option>').join(''));
   const scanInput = $('#scanCode');
   if (scanInput && shouldFocusScan()) setTimeout(() => { if (shouldFocusScan()) scanInput.focus(); }, 30);
 }
 
+async function markNotFound(id, btn) {
+  await withButtonLock(btn, async () => {
+    await ApiClient.post('/api/orders/' + id + '/not-found', {});
+    toast('سُجل الطرد «مش لاقيه»؛ أي مسح لاحق له يلغي العلامة تلقائيًا.');
+    await loadRouteData('warehouse');
+    renderWarehouse();
+    if (warehouseLookupResults.length) renderWarehouseLookup();
+  }, { loadingText: 'جاري التعليم…' });
+}
+function warehouseLookupCardHtml(o) {
+  const canRegister = ['manager', 'office'].includes(S.user.role) && o.custody_conflict;
+  return '<article class="warehouse-card lookup-card"><h4>' + codeHtml(o.code) + ' — ' + esc(o.customer_name) + '</h4>' +
+    '<p>' + statusBadge(o.status) + ' ' + locationBadgeHtml(o) + ' ' + custodyFlagsHtml(o) + '</p>' +
+    '<p><strong>العهدة الحالية:</strong> ' + esc(o.custody_summary || o.custody_label || '') + '</p>' +
+    (o.warehouse_location ? '<p class="warehouse-location-big">' + esc(o.warehouse_location.scan_code || ('LOC-' + o.warehouse_location.code)) + ' — ' + esc(o.warehouse_location.name) + '</p>' : '') +
+    '<p>آخر مسح: ' + (o.last_scan_at ? esc(o.last_scan_label || '') + ' — ' + esc(fmtDate(o.last_scan_at)) + (o.last_scan_by ? ' — بواسطة ' + esc(o.last_scan_by) : '') : 'لا مسح مسجل') + '</p>' +
+    '<p>الراسل: ' + esc(merchantName(o.merchant_id)) + ' — المنطقة: ' + esc(areaName(o)) + ' — الهاتف: ' + phoneHtml(o.phone) + '</p>' +
+    '<div class="card-actions"><button type="button" class="big" data-lookup-not-found="' + o.id + '">مش لاقيه</button>' +
+    (canRegister ? '<button type="button" class="primary big" data-register-warehouse="' + o.id + '">تسجيل وجوده بالمخزن</button>' : '') + '</div></article>';
+}
+function renderWarehouseLookup() {
+  const box = $('#warehouseLookupResult');
+  if (!box) return;
+  box.innerHTML = warehouseLookupResults.length ? warehouseLookupResults.map(warehouseLookupCardHtml).join('') : emptyState('لا نتائج', 'جرّب كود الأوردر أو رقم الهاتف أو جزءًا من اسم العميل.');
+  $$('[data-lookup-not-found]', box).forEach(b => b.onclick = () => markNotFound(Number(b.dataset.lookupNotFound), b));
+  $$('[data-register-warehouse]', box).forEach(b => b.onclick = () => registerInWarehouseFlow(Number(b.dataset.registerWarehouse), b));
+}
+async function warehouseLookup() {
+  const input = $('#warehouseLookupInput');
+  const q = input ? input.value.trim() : '';
+  if (!q) return toast('اكتب كود الأوردر أو الهاتف أو اسم العميل أولًا.', true);
+  const r = await ApiClient.get('/api/warehouse/lookup?q=' + encodeURIComponent(q));
+  warehouseLookupResults = r.orders || [];
+  renderWarehouseLookup();
+}
+async function registerInWarehouseFlow(id, btn) {
+  const o = warehouseLookupResults.find(x => x.id === id) || orderById(id);
+  if (!o) return;
+  const conflictName = o.custody_conflict ? o.custody_conflict.courier_name : '';
+  const body = '<p>الأوردر ده متسجل مع المندوب <strong>' + esc(conflictName) + '</strong> لكنه موجود فعليًا بالمخزن. التسجيل يعيد العهدة للمخزن مع سجل تدقيق وتنبيه للمندوب.</p>' +
+    '<label>سبب التسجيل <input name="reason" required placeholder="مثال: وُجد على رف المشاكل أثناء الفرز"></label>' +
+    '<label>مكان الطرد بالمخزن <select name="warehouse_location_id"><option value="">تلقائي حسب نوع الطرد</option>' + ((S.warehouse_locations || []).map(loc => '<option value="' + loc.id + '">' + esc(loc.scan_code || ('LOC-' + loc.code)) + ' — ' + esc(loc.name) + '</option>').join('')) + '</select></label>';
+  await openActionModal('تسجيل وجوده بالمخزن — ' + o.code, body, 'تسجيل بالمخزن', async form => {
+    const reason = form.elements.reason.value.trim();
+    if (!reason) throw new Error('سبب التسجيل إلزامي.');
+    const payload = { reason };
+    if (form.elements.warehouse_location_id.value) payload.warehouse_location_id = Number(form.elements.warehouse_location_id.value);
+    await ApiClient.post('/api/orders/' + id + '/register-in-warehouse', payload);
+    toast('سُجل وجود الطرد بالمخزن وعادت عهدته للمخزن.');
+    await loadRouteData('warehouse');
+    await warehouseLookup();
+    renderWarehouse();
+  }, btn);
+}
 function followupOrdersByStatus(status) { return (S.orders || []).filter(o => o.status === status); }
 function renderFollowup() {
   const box = $('#followupList');
@@ -2123,6 +2270,48 @@ function saveCourierRoute(tripId, orders) {
 function courierDone(order) {
   return ['delivered', 'partial', 'returned', 'cancelled'].includes(order.status) || (order.status === 'evasion' && order.evasionApproved);
 }
+function renderCourierTransferRequests() {
+  const box = $('#transferRequests');
+  if (!box || !S || S.user.role !== 'courier') return;
+  const data = S.transferRequests || {};
+  const incoming = data.incoming || [];
+  const outgoing = data.outgoing || [];
+  let html = '';
+  if (incoming.length) {
+    html += '<h4>طلبات نقل تحتاج موافقتك</h4>' + incoming.map(r => '<article class="courier-card"><h4>' + codeHtml(r.order_code) + ' — ' + esc(r.customer_name || '') + '</h4><p>المندوب ' + esc(r.to_courier_name || '') + ' مسح الطرد وطلب نقل عهدته إليه. الطرد ما زال على اسمك ومسؤوليتك حتى توافق.</p><div class="card-actions"><button type="button" class="primary big" data-transfer-approve="' + r.id + '">موافقة على نقل العهدة</button><button type="button" class="big" data-transfer-reject="' + r.id + '">رفض النقل</button></div></article>').join('');
+  }
+  if (outgoing.length) {
+    html += '<h4>طلبات نقل أرسلتها</h4>' + outgoing.map(r => '<article class="courier-card"><h4>' + codeHtml(r.order_code) + ' — ' + esc(r.customer_name || '') + '</h4><p>بانتظار موافقة المندوب ' + esc(r.from_courier_name || '') + '؛ الطرد على اسمه ومسؤوليته حتى يوافق.</p></article>').join('');
+  }
+  box.innerHTML = html || '<p class="muted">لا طلبات نقل عهدة معلقة.</p>';
+  $$('[data-transfer-approve]', box).forEach(b => b.onclick = () => courierTransferDecision(Number(b.dataset.transferApprove), 'approve', b));
+  $$('[data-transfer-reject]', box).forEach(b => b.onclick = () => courierTransferDecision(Number(b.dataset.transferReject), 'reject', b));
+}
+async function courierTransferDecision(id, decision, btn) {
+  await withButtonLock(btn, async () => {
+    await ApiClient.post('/api/courier/transfer-requests/' + id + '/' + decision, {});
+    toast(decision === 'approve' ? 'وافقت على نقل العهدة؛ الطرد أصبح على اسم المندوب المستلم.' : 'رفضت نقل العهدة؛ الطرد باقٍ على اسمك.');
+    await loadRouteData('courier');
+    renderCourier();
+  }, { loadingText: 'جاري تسجيل القرار…' });
+}
+async function courierTransferScan() {
+  const input = $('#transferScanCode');
+  const result = $('#transferScanResult');
+  const code = input ? input.value.trim() : '';
+  if (!code) return toast('امسح كود الطرد أولًا.', true);
+  try {
+    const r = await ApiClient.post('/api/courier/transfer-scan', { code });
+    if (result) result.textContent = r.message || 'سُجل مسح النقل.';
+    toast(r.message || 'سُجل مسح النقل.');
+    if (input) input.value = '';
+    await loadRouteData('courier');
+    renderCourier();
+  } catch (e) {
+    if (result) result.textContent = e.message;
+    toast(e.message, true);
+  }
+}
 function renderCourier() {
   const box = $('#courierOrders');
   if (!box || !S || S.user.role !== 'courier') return;
@@ -2183,6 +2372,7 @@ function renderCourier() {
     navigator.geolocation.getCurrentPosition(p => { const el = $('#evgps-' + id); el.textContent = 'تم تحديد الموقع: ' + p.coords.latitude.toFixed(5) + '، ' + p.coords.longitude.toFixed(5); el.dataset.lat = p.coords.latitude; el.dataset.lng = p.coords.longitude; }, () => toast('تعذر تحديد GPS. سيُسجل الموقع يدويًا من الوصف.', true));
   });
   $$('[data-evsend]', box).forEach(b => b.onclick = () => courierEvasionFlow(Number(b.dataset.evsend), b));
+  renderCourierTransferRequests();
 }
 function moveCourierOrder(orderId, dir, tripId) {
   const trip = tripId ? indexes.trips.get(Number(tripId)) : courierTrip();
@@ -2887,6 +3077,32 @@ function bindEvents() {
       }, { loadingText: 'جاري الحفظ…' });
     } catch (err) { toast(err.message, true); }
   };
+  const locationForm = $('#locationForm');
+  if (locationForm) locationForm.onsubmit = async e => {
+    e.preventDefault();
+    const form = e.target;
+    const fd = new FormData(form);
+    try {
+      await withButtonLock(submitButton(form), async () => {
+        await ApiClient.post('/api/warehouse-locations', { code: fd.get('code'), name: fd.get('name'), kind: fd.get('kind') || 'general', merchant_id: fd.get('merchant_id') ? Number(fd.get('merchant_id')) : null, area_id: fd.get('area_id') ? Number(fd.get('area_id')) : null, postpone_until: fd.get('postpone_until') || '' });
+        form.reset(); toast('تمت إضافة مكان المخزن.'); await load();
+      }, { loadingText: 'جاري الإضافة…' });
+    } catch (err) { toast(err.message, true); }
+  };
+  const warehouseLookupBtn = $('#warehouseLookupBtn');
+  if (warehouseLookupBtn) warehouseLookupBtn.onclick = () => warehouseLookup().catch(err => toast(err.message, true));
+  const warehouseLookupInput = $('#warehouseLookupInput');
+  if (warehouseLookupInput) warehouseLookupInput.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); warehouseLookup().catch(err => toast(err.message, true)); } });
+  const warehouseLocationSelect = $('#warehouseLocationSelect');
+  if (warehouseLocationSelect) warehouseLocationSelect.addEventListener('change', () => {
+    const id = Number(warehouseLocationSelect.value || 0);
+    warehouseSessionLocation = id ? ((S && S.warehouse_locations) || []).find(l => Number(l.id) === id) || null : null;
+    renderWarehouseLocationControls();
+  });
+  const transferScanBtn = $('#transferScanBtn');
+  if (transferScanBtn) transferScanBtn.onclick = () => courierTransferScan();
+  const transferScanCode = $('#transferScanCode');
+  if (transferScanCode) transferScanCode.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); courierTransferScan(); } });
   const orderForm = $('#orderForm');
   orderForm.elements.area_id.addEventListener('change', () => updateOrderFeePreview());
   orderForm.elements.merchant_id.addEventListener('change', () => updateOrderFeePreview());
@@ -3053,6 +3269,29 @@ function bindEvents() {
         await withButtonLock(scanAssignBtn, async () => {
           const r = await ApiClient.post('/api/couriers/scan-assign', { courier_user_id: courierId, session_courier_user_id: courierId, code });
           scanSession.lastActivity = Date.now();
+          if (r.custody_conflict && r.requires_transfer_confirmation) {
+            beep(false);
+            resultEl.textContent = r.message;
+            $('#scanAssignCode').value = '';
+            await confirmAction('نقل عهدة بين مناديب', '<p>' + esc(r.message) + '</p><p>تأكيد النقل ينقل الطرد والمسؤولية إلى المندوب المختار فورًا ويُسجل في التدقيق.</p>', 'تأكيد نقل العهدة', async () => {
+              const r2 = await ApiClient.post('/api/couriers/scan-assign', { courier_user_id: courierId, session_courier_user_id: courierId, code, confirm_transfer: true });
+              scanSession.count += 1;
+              renderScanSession();
+              beep(true);
+              resultEl.textContent = 'نُقلت العهدة: ' + r2.code + ' لقسم المندوب في رحلة ' + r2.trip_id + '.';
+              await load();
+              renderScanSession();
+              $('#scanAssignCode').focus();
+            });
+            return;
+          }
+          if (r.custody_conflict) {
+            beep(false);
+            resultEl.textContent = r.message;
+            $('#scanAssignCode').value = '';
+            $('#scanAssignCode').focus();
+            return;
+          }
           if (r.partial) {
             beep(false);
             resultEl.textContent = r.message;

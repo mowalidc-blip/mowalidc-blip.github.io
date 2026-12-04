@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>سيستم شركة شحن</title>
-<link rel="stylesheet" href="assets/styles.css?v=18">
+<link rel="stylesheet" href="assets/styles.css?v=19">
 </head>
 <body>
 <div id="globalProgress" class="global-progress" aria-hidden="true"><span></span></div>
@@ -318,11 +318,23 @@
         <h3>الفرز واستلام الطرود</h3>
         <p class="muted">امسح الكود أو اكتبه ثم اضغط Enter؛ الاستلام فوري مع تنبيه صوتي وبصري. الشاشة لاستلام الشحنات من الرواسل والطرود الراجعة فقط، دون أسعار أو كشوف حساب.</p>
         <div id="scanBox" class="scan-box">
-          <label for="scanCode">كود الشحنة</label>
-          <input id="scanCode" type="text" inputmode="text" autocomplete="off" placeholder="امسح أو اكتب الكود ثم Enter">
+          <label for="scanCode">كود الشحنة أو كود مكان LOC</label>
+          <input id="scanCode" type="text" inputmode="text" autocomplete="off" placeholder="امسح كود الرف LOC مرة واحدة ثم امسح الطرود، أو امسح كود الشحنة">
+          <div class="filters">
+            <select id="warehouseLocationSelect" aria-label="جلسة مكان المخزن"><option value="">مكان تلقائي حسب نوع الطرد</option></select>
+            <select id="returnSessionCourier" aria-label="جلسة رجوع مندوب"><option value="">رجوع عام — بلا جلسة مندوب</option></select>
+          </div>
+          <p id="locationSession" class="scan-result" aria-live="polite">جلسة مكان: تلقائي — العادي على رف فرز منطقته، والمرتجع/اللاغي على رف راسله، والمؤجل على رف تاريخه.</p>
           <p id="scanResult" class="scan-result" aria-live="polite"></p>
           <div id="scanNext" class="import-next"></div>
         </div>
+        <h4>دوّر على أوردر</h4>
+        <p class="muted">ابحث بالكود أو الهاتف أو اسم العميل لتعرف فورًا: العهدة الحالية، والمكان الفعلي إن كان بالمخزن، وآخر مسح.</p>
+        <div class="filters">
+          <input id="warehouseLookupInput" type="search" placeholder="كود الأوردر أو الهاتف أو اسم العميل" aria-label="بحث سريع عن أوردر">
+          <button type="button" id="warehouseLookupBtn" class="primary">دوّر على أوردر</button>
+        </div>
+        <div id="warehouseLookupResult"></div>
         <div id="warehouseAlerts"></div>
         <div id="postponedReassign"></div>
         <h4>محضر استلام دفعة تاجر</h4>
@@ -345,6 +357,8 @@
         <div id="intakeList"></div>
         <h4>طرود راجعة بانتظار الاستلام بالمخزن</h4>
         <div id="warehouseList"></div>
+        <h4>طرود موجودة بالمخزن وأماكنها</h4>
+        <div id="warehouseStoredList"></div>
         <h4>تسليم مرتجعات للراسل</h4>
         <div class="filters">
           <select id="handoverSender" aria-label="الراسل"></select>
@@ -380,6 +394,16 @@
           </select>
         </div>
         <div id="courierOrders"></div>
+        <section class="card">
+          <h4>نقل عهدة بالمسح</h4>
+          <p class="muted">امسح طردًا مع مندوب آخر لطلب نقل عهدته إليك؛ الطرد يبقى على اسم المندوب المسلِّم حتى يوافق هو بنفسه.</p>
+          <div class="filters">
+            <input id="transferScanCode" type="text" autocomplete="off" placeholder="امسح كود الطرد" aria-label="كود طرد نقل العهدة">
+            <button type="button" id="transferScanBtn" class="primary">مسح وطلب نقل</button>
+          </div>
+          <p id="transferScanResult" class="scan-result" aria-live="polite"></p>
+          <div id="transferRequests"></div>
+        </section>
         <button id="requestClose" type="button" class="primary big full">إنهاء الرحلة وطلب التقفيلة</button>
       </div>
     </section>
@@ -439,11 +463,24 @@
           <button type="submit">حفظ السعر الخاص</button>
         </form>
         <p class="muted">السعر الخاص لراسل في منطقة يتفوق على أسعار المنطقة العامة عند إنشاء الشحنة أو استيرادها أو تعديلها، ولا يغيّر الشحنات المجمدة القائمة. سياسة مرتجع الراسل تتفوق على إعداد الشركة العام.</p>
+        <form id="locationForm" class="form compact" novalidate>
+          <label>كود مكان المخزن <input name="code" required placeholder="مثال: A1 أو RET-1"></label>
+          <label>اسم المكان <input name="name" required placeholder="مثال: رف فرز القاهرة"></label>
+          <label>نوع المكان
+            <select name="kind"><option value="general">عام</option><option value="sort">رف فرز منطقة</option><option value="returns">رف مرتجعات راسل</option><option value="cancelled">رف لاغي راسل</option><option value="postponed">رف مؤجل بتاريخ</option><option value="problems">رف مشاكل/مراجعة</option></select>
+          </label>
+          <label>الراسل (لرفوف المرتجعات/اللاغي) <select name="merchant_id"><option value="">بلا راسل</option></select></label>
+          <label>المنطقة (لرف الفرز) <select name="area_id"><option value="">بلا منطقة</option></select></label>
+          <label>تاريخ المؤجل <input name="postpone_until" type="date"></label>
+          <button type="submit">إضافة مكان مخزن</button>
+        </form>
+        <p class="muted">كود الطباعة لكل مكان بصيغة LOC-&lt;code&gt;. الطرد العادي يذهب تلقائيًا لرف فرز منطقته، والاستثناءات لرفوفها؛ جلسة المكان في شاشة المخزن تنسب الطرود المتتالية لرف واحد بمسحة واحدة.</p>
         <div class="lists">
           <div><h4>الرواسل</h4><ul id="sendersList"></ul></div>
           <div><h4>المناديب</h4><ul id="couriersList"></ul></div>
           <div><h4>المناطق وأسعار التوصيل</h4><ul id="areasList"></ul></div>
           <div><h4>أسعار خاصة (راسل × منطقة)</h4><ul id="pricesList"></ul></div>
+          <div><h4>أماكن المخزن</h4><ul id="locationsList"></ul></div>
         </div>
       </section>
 
@@ -495,7 +532,7 @@
 </div>
 
 <div id="printArea" class="print-area" aria-hidden="true"></div>
-<script src="assets/calc.js?v=18"></script>
-<script src="assets/app.js?v=18"></script>
+<script src="assets/calc.js?v=19"></script>
+<script src="assets/app.js?v=19"></script>
 </body>
 </html>

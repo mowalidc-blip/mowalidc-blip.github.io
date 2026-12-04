@@ -261,3 +261,8 @@ tr:last-child td{border-bottom:0}
 .import-next{display:flex;gap:9px;flex-wrap:wrap;margin-top:10px}
 .trip-manage-card{border:2px solid #1a9e54}
 @media (max-width:640px){.next-step button{flex:1 1 140px;min-height:48px}.cash-diff{flex-basis:100%}}
+/* جولة العهدة والمكان: مكان فعلي كبير وتنبيهات تعارض ومش لاقيه. */
+.warehouse-location{display:inline-block;border:2px solid #0f3d2e;background:#eaf4ee;border-radius:8px;padding:2px 8px;font-weight:900;font-size:1.05rem;margin-inline-start:6px}
+.warehouse-location-big{font-size:1.7rem;font-weight:900;border:3px solid #0f3d2e;background:#eaf4ee;border-radius:10px;padding:10px;text-align:center}
+.lookup-card{border:2px solid #0f3d2e}
+.bad{display:inline-block;border:2px solid #c62828;color:#c62828;border-radius:8px;padding:2px 8px;font-weight:900;margin-inline-start:6px}
