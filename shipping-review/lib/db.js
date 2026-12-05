@@ -8,6 +8,182 @@ const path = require('node:path');
 const { AsyncLocalStorage } = require('node:async_hooks');
 const txContext = new AsyncLocalStorage();
 
+/* قياس تشخيصي (go-live-1.2): مغلق افتراضيًا ولا يعمل إلا بـ SHIPPING_DIAG=1.
+   يفكك زمن الطلب إلى انتظار تجمع الاتصالات (pool wait) وانتظار الأقفال
+   (lock wait) وزمن تنفيذ الاستعلامات غير القافلة (sql) وزمن الاستعلامات
+   القافلة شاملًا انتظارها (lock_query) وعدد الاستعلامات، مع مؤشرات التجمع.
+   عند الإغلاق لا يتغير أي مسار تنفيذ: كل التفاف مشروط بـ DIAG. */
+const DIAG = process.env.SHIPPING_DIAG === '1';
+const diagContext = new AsyncLocalStorage();
+const diagGlobal = { queries: 0, sql_ms: 0, lock_query_ms: 0, lock_wait_ms: 0, pool_wait_ms: 0, tx_count: 0, tx_retries: 0, errors: 0, max_waiting: 0, records: [] };
+function diagNow() { return Number(process.hrtime.bigint()) / 1e6; }
+function diagRound(x) { return Math.round(Number(x || 0) * 100) / 100; }
+function isLockSql(sql) { return /FOR\s+(UPDATE|SHARE|NO\s+KEY\s+UPDATE|KEY\s+SHARE)\b/i.test(String(sql || '')) || /pg_advisory(_xact)?_lock/i.test(String(sql || '')); }
+function poolStats() {
+  if (!pool) return null;
+  return { total: pool.totalCount, idle: pool.idleCount, waiting: pool.waitingCount, max: pool.options ? pool.options.max : null };
+}
+function newDiagRecord(label) {
+  return { label: label || '', started_at: new Date().toISOString(), _t0: diagNow(), wall_ms: 0, pool_wait_ms: 0, lock_wait_ms: 0, lock_query_ms: 0, sql_ms: 0, db_busy_ms: 0, _busyActive: 0, _busySince: 0, query_count: 0, lock_query_count: 0, tx_count: 0, tx_retries: 0, errors: 0, max_waiting: 0, pool_start: null, pool_end: null };
+}
+/* زمن انشغال قاعدة البيانات باتحاد فترات الاستعلامات: مجموع أزمنة الاستعلامات
+   قد يتجاوز زمن الطلب عند توازٍ داخلي، فالتفكيك الصادق هو wall = db_busy
+   (اتحاد فترات الانتظار والتنفيذ) + زمن خارج قاعدة البيانات. */
+function busyStart(rec, from) {
+  if (!rec) return;
+  if (rec._busyActive === 0) rec._busySince = from;
+  rec._busyActive++;
+}
+function busyEnd(rec) {
+  if (!rec) return;
+  rec._busyActive = Math.max(0, rec._busyActive - 1);
+  if (rec._busyActive === 0) rec.db_busy_ms += diagNow() - rec._busySince;
+}
+function busyNow(rec) {
+  return rec.db_busy_ms + (rec._busyActive > 0 ? diagNow() - rec._busySince : 0);
+}
+/* رصد انتظار القفل الفعلي على Postgres: عينة دورية من pg_stat_activity
+   لاتصال الاستعلام القافل أثناء تنفيذه؛ الزمن الذي يقضيه wait_event_type='Lock'
+   يُحتسب انتظار قفل. دقة العينة ±5ms تقريبًا، والاستعلامات القافلة الأقصر من
+   فترة العينة قد تُقرأ صفرًا. اتصال الرصد منفصل عن التجمع، ويستخدم
+   SHIPPING_DIAG_DIRECT_URL إن ضُبط حتى لا يمر بتأخير الشبكة المحقون. */
+const lockWatchers = new Map();
+let lockWatchTimer = null;
+let lockWatchClientPromise = null;
+function lockWatchClient() {
+  if (!lockWatchClientPromise) {
+    lockWatchClientPromise = (async () => {
+      const { Client } = require('pg');
+      const c = new Client({ connectionString: process.env.SHIPPING_DIAG_DIRECT_URL || DATABASE_URL });
+      await c.connect();
+      return c;
+    })().catch(() => null);
+  }
+  return lockWatchClientPromise;
+}
+function watchLock(pid, rec) {
+  if (!pid) return null;
+  const w = { pid: Number(pid), rec, lockMs: 0, last: diagNow() };
+  lockWatchers.set(w.pid, w);
+  if (!lockWatchTimer) {
+    lockWatchTimer = setInterval(async () => {
+      if (!lockWatchers.size) { clearInterval(lockWatchTimer); lockWatchTimer = null; return; }
+      const client = await lockWatchClient();
+      if (!client) return;
+      const pids = [...lockWatchers.keys()];
+      try {
+        const r = await client.query('SELECT pid, wait_event_type FROM pg_stat_activity WHERE pid = ANY($1)', [pids]);
+        const now = diagNow();
+        const byPid = new Map(r.rows.map(x => [Number(x.pid), x.wait_event_type]));
+        for (const [p, w2] of lockWatchers) { if (byPid.get(p) === 'Lock') w2.lockMs += now - w2.last; w2.last = now; }
+      } catch (e) { /* الرصد أفضل جهد؛ فشله لا يوقف القياس */ }
+    }, 5);
+    if (lockWatchTimer.unref) lockWatchTimer.unref();
+  }
+  return w;
+}
+function unwatchLock(w) { if (!w) return 0; lockWatchers.delete(w.pid); return w.lockMs; }
+function accountQuery(rec, lock, dt, watch) {
+  const lw = unwatchLock(watch);
+  diagGlobal.queries++;
+  if (lock) { diagGlobal.lock_query_ms += dt; diagGlobal.lock_wait_ms += lw; } else diagGlobal.sql_ms += dt;
+  if (rec) {
+    rec.query_count++;
+    if (lock) { rec.lock_query_count++; rec.lock_query_ms += dt; rec.lock_wait_ms += lw; } else rec.sql_ms += dt;
+  }
+}
+async function diagQuery(runQuery, sql, pid, busyFrom) {
+  const rec = diagContext.getStore();
+  const lock = isLockSql(sql);
+  const watch = lock && isPg ? watchLock(pid, rec) : null;
+  const t0 = diagNow();
+  busyStart(rec, busyFrom == null ? t0 : busyFrom);
+  try {
+    const r = await runQuery();
+    accountQuery(rec, lock, diagNow() - t0, watch);
+    return r;
+  } catch (e) {
+    accountQuery(rec, lock, diagNow() - t0, watch);
+    diagGlobal.errors++;
+    if (rec) rec.errors++;
+    throw e;
+  } finally {
+    busyEnd(rec);
+  }
+}
+/* استعلام Postgres خارج معاملة مع قياس انتظار التجمع: اقتناء صريح للاتصال
+   (وهو ما يفعله pool.query داخليًا) حتى يُفصل زمن الانتظار عن زمن التنفيذ. */
+async function pgQueryDiag(sql, params) {
+  const rec = diagContext.getStore();
+  if (pool.waitingCount > diagGlobal.max_waiting) diagGlobal.max_waiting = pool.waitingCount;
+  if (rec && pool.waitingCount > rec.max_waiting) rec.max_waiting = pool.waitingCount;
+  const t0 = diagNow();
+  const client = await pool.connect();
+  const pw = diagNow() - t0;
+  diagGlobal.pool_wait_ms += pw;
+  if (rec) rec.pool_wait_ms += pw;
+  try { return await diagQuery(() => client.query(sql, params), sql, client.processID, t0); }
+  finally { client.release(); }
+}
+function diagSqlite(fn, sql) {
+  const rec = diagContext.getStore();
+  const lock = isLockSql(sql);
+  const t0 = diagNow();
+  busyStart(rec, t0);
+  try {
+    const r = fn();
+    accountQuery(rec, lock, diagNow() - t0, null);
+    return r;
+  } catch (e) {
+    accountQuery(rec, lock, diagNow() - t0, null);
+    diagGlobal.errors++;
+    if (rec) rec.errors++;
+    throw e;
+  } finally {
+    busyEnd(rec);
+  }
+}
+async function runWithDiagnostics(label, fn) {
+  if (!DIAG) return fn();
+  const rec = newDiagRecord(label);
+  rec.pool_start = poolStats();
+  try { return await diagContext.run(rec, fn); }
+  finally {
+    rec.wall_ms = diagRound(diagNow() - rec._t0);
+    rec.pool_wait_ms = diagRound(rec.pool_wait_ms);
+    rec.lock_wait_ms = diagRound(rec.lock_wait_ms);
+    rec.lock_query_ms = diagRound(rec.lock_query_ms);
+    rec.sql_ms = diagRound(rec.sql_ms);
+    rec.db_busy_ms = diagRound(busyNow(rec));
+    rec.pool_end = poolStats();
+    diagGlobal.records.push(rec);
+    if (diagGlobal.records.length > 500) diagGlobal.records.shift();
+  }
+}
+function currentDiagnosticsHeader() {
+  if (!DIAG) return '';
+  const rec = diagContext.getStore();
+  if (!rec) return '';
+  return JSON.stringify({
+    pw: diagRound(rec.pool_wait_ms), lw: diagRound(rec.lock_wait_ms), lq: diagRound(rec.lock_query_ms),
+    sql: diagRound(rec.sql_ms), db: diagRound(busyNow(rec)), q: rec.query_count, lqn: rec.lock_query_count,
+    tx: rec.tx_count, txr: rec.tx_retries, err: rec.errors,
+    wall: diagRound(diagNow() - rec._t0), wm: rec.max_waiting
+  });
+}
+function diagnosticsSnapshot() {
+  return {
+    enabled: DIAG,
+    pool: poolStats(),
+    global: {
+      queries: diagGlobal.queries, sql_ms: diagRound(diagGlobal.sql_ms), lock_query_ms: diagRound(diagGlobal.lock_query_ms),
+      lock_wait_ms: diagRound(diagGlobal.lock_wait_ms), pool_wait_ms: diagRound(diagGlobal.pool_wait_ms),
+      tx_count: diagGlobal.tx_count, tx_retries: diagGlobal.tx_retries, errors: diagGlobal.errors, max_waiting: diagGlobal.max_waiting
+    },
+    records: diagGlobal.records.slice(-50)
+  };
+}
+
 const ROOT = path.join(__dirname, '..');
 const DATABASE_URL = process.env.DATABASE_URL || '';
 const DB_PATH = process.env.SHIPPING_DB || path.join(ROOT, 'data', 'shipping.db');
@@ -17,7 +193,7 @@ let sqlite = null;
 let pool = null;
 let initPromise = null;
 /* عند تغيير الجداول أو الفهارس أو الترحيلات يجب رفع هذه النسخة حتى تُعاد التهيئة مرة واحدة. */
-const SCHEMA_VERSION = '2026-12-04-scanner-external-reuse-v1';
+const SCHEMA_VERSION = '2026-12-05-go-live-1.2-row-locks-v1';
 
 function pgSql(sql) {
   // ترجمة ? إلى $n خارج النصوص المفردة فقط، حتى لا تُفسد علامة استفهام داخل قيمة نصية.
@@ -131,7 +307,14 @@ const INDEXES = [
   /* باركود الشركة الخارجي فريد بين الشحنات النشطة فقط؛ المنتهية/المسوّاة
      لا تمنع إعادة استخدام ملصقها، والفراغ مسموح لشحنات بلا ملصق. */
   "CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_external_ref_active_unique ON orders(external_ref) WHERE external_ref IS NOT NULL AND external_ref<>'' AND settled=0 AND custody_status<>'closed' AND COALESCE(handed_to_sender_at,'')=''",
-  'CREATE INDEX IF NOT EXISTS idx_orders_sync_ref ON orders(sync_ref)'
+  'CREATE INDEX IF NOT EXISTS idx_orders_sync_ref ON orders(sync_ref)',
+  /* go-live-1.2: عهدة مفتوحة واحدة لكل شحنة على مستوى قاعدة البيانات؛
+     السطور المحولة (transferred_out) والمقفولة بتقفيلة قسمها لا تُعد مفتوحة. */
+  "CREATE UNIQUE INDEX IF NOT EXISTS idx_trip_orders_one_open_custody ON trip_orders(order_id) WHERE COALESCE(result_status,'')<>'transferred_out' AND COALESCE(closed_at,'')=''",
+  /* مفتاح حدث المزامنة فريد عالميًا: إعادة إرسال نفس الحدث لا تُطبق مرتين
+     حتى لو وصل من جلسة/مستخدم مختلف. */
+  "CREATE UNIQUE INDEX IF NOT EXISTS idx_sync_operations_event_unique ON sync_operations(event_id) WHERE COALESCE(event_id,'')<>''",
+  "CREATE UNIQUE INDEX IF NOT EXISTS idx_sync_exceptions_event_unique ON sync_exceptions(event_id) WHERE COALESCE(event_id,'')<>''"
 ];
 
 /* فهارس بحث نصي لحجم آلاف الشحنات يوميًا:
@@ -390,7 +573,9 @@ const CLAUDE2_BACKFILL_SQL = [
 /* جولة Claude الثالثة: سقف تعويض اختياري لكل راسل، وتتبع قطع فعلي.
    الشحنات القائمة التي تجاوزت الاستلام قبل التتبع تُعبَّأ قطعها كمستلمة حتى لا تتعطل. */
 const MERCHANT_CLAUDE3_COLUMNS = [
-  ['compensation_cap', 'REAL']
+  ['compensation_cap', 'REAL'],
+  /* تعطيل الراسل المكرر المشوه بدل حذفه: active=0 يخرجه من قوائم الاختيار والاستيراد. */
+  ['active', 'INTEGER DEFAULT 1']
 ];
 const PIECE_INDEX_UNION = Array.from({ length: 50 }, (_, i) => 'SELECT ' + (i + 1) + ' AS i').join(' UNION ');
 const PIECE_BACKFILL_SQL = [
@@ -434,6 +619,18 @@ const RETURN_WHATSAPP_BARCODE_BACKFILL_SQL = [
   "UPDATE orders SET external_ref='' WHERE COALESCE(sync_ref,'')<>'' AND external_ref=sync_ref AND external_ref LIKE 'ord-%'",
   "UPDATE orders SET external_ref='' WHERE COALESCE(external_ref,'')<>'' AND id NOT IN (SELECT MIN(id) FROM orders WHERE COALESCE(external_ref,'')<>'' GROUP BY external_ref)",
   "UPDATE custody_transfer_requests SET status='rejected', decided_by='النظام', note='أُلغي تلقائيًا لوجود طلب نقل معلق أسبق لنفس الشحنة' WHERE status='pending' AND id NOT IN (SELECT MIN(id) FROM custody_transfer_requests WHERE status='pending' GROUP BY order_id)"
+];
+/* go-live-1.2: تنظيف آمن قبل قيود العهدة المفتوحة ومفاتيح المزامنة.
+   سطور أقسام مقفولة بلا closed_at تُختم بتقفيلتها، والازدواج المفتوح القديم
+   يُبقى منه الأحدث (نفس ما تختاره قراءات العهدة الحالية) ويُحوَّل الباقي
+   transferred_out دون حذف تاريخ، ثم تُصلح مؤشرات الشحنة الحالية. */
+const GO_LIVE_12_CLEANUP_SQL = [
+  "UPDATE trip_orders SET closed_at=(SELECT tc.closed_at FROM trip_couriers tc WHERE tc.id=trip_orders.trip_courier_id) WHERE COALESCE(closed_at,'')='' AND COALESCE(result_status,'')<>'transferred_out' AND EXISTS (SELECT 1 FROM trip_couriers tc WHERE tc.id=trip_orders.trip_courier_id AND tc.status='closed' AND COALESCE(tc.closed_at,'')<>'')",
+  "UPDATE trip_orders SET closed_at=CURRENT_TIMESTAMP WHERE COALESCE(closed_at,'')='' AND COALESCE(result_status,'')<>'transferred_out' AND EXISTS (SELECT 1 FROM trip_couriers tc WHERE tc.id=trip_orders.trip_courier_id AND tc.status='closed')",
+  "UPDATE trip_orders SET transferred_to_trip_courier_id=(SELECT t2.trip_courier_id FROM trip_orders t2 WHERE t2.order_id=trip_orders.order_id AND COALESCE(t2.result_status,'')<>'transferred_out' AND COALESCE(t2.closed_at,'')='' ORDER BY t2.id DESC LIMIT 1), result_status='transferred_out', closed_at=CURRENT_TIMESTAMP WHERE COALESCE(result_status,'')<>'transferred_out' AND COALESCE(closed_at,'')='' AND id NOT IN (SELECT MAX(id) FROM trip_orders WHERE COALESCE(result_status,'')<>'transferred_out' AND COALESCE(closed_at,'')='' GROUP BY order_id)",
+  "UPDATE orders SET current_trip_id=(SELECT t.trip_id FROM trip_orders t WHERE t.order_id=orders.id AND COALESCE(t.result_status,'')<>'transferred_out' AND COALESCE(t.closed_at,'')='' ORDER BY t.id DESC LIMIT 1), current_trip_courier_id=(SELECT t.trip_courier_id FROM trip_orders t WHERE t.order_id=orders.id AND COALESCE(t.result_status,'')<>'transferred_out' AND COALESCE(t.closed_at,'')='' ORDER BY t.id DESC LIMIT 1) WHERE current_trip_courier_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM trip_orders t WHERE t.order_id=orders.id AND t.trip_courier_id=orders.current_trip_courier_id AND COALESCE(t.result_status,'')<>'transferred_out' AND COALESCE(t.closed_at,'')='') AND EXISTS (SELECT 1 FROM trip_orders t WHERE t.order_id=orders.id AND COALESCE(t.result_status,'')<>'transferred_out' AND COALESCE(t.closed_at,'')='')",
+  "DELETE FROM sync_operations WHERE COALESCE(event_id,'')<>'' AND id NOT IN (SELECT MIN(id) FROM sync_operations WHERE COALESCE(event_id,'')<>'' GROUP BY event_id)",
+  "DELETE FROM sync_exceptions WHERE COALESCE(event_id,'')<>'' AND id NOT IN (SELECT MIN(id) FROM sync_exceptions WHERE COALESCE(event_id,'')<>'' GROUP BY event_id)"
 ];
 const CUSTODY_LOCATION_BACKFILL_SQL = [
   'UPDATE orders SET warehouse_location_id=NULL WHERE custody_status IN (\'with_courier\',\'closed\',\'awaiting_pickup\') AND custody_conflict_courier_user_id IS NULL',
@@ -562,6 +759,7 @@ async function migratePg(query) {
     for (const r of roleChecks) await q('ALTER TABLE users DROP CONSTRAINT "' + String(r.conname).replace(/"/g, '') + '"');
     await q("ALTER TABLE users ADD CONSTRAINT users_role_check CHECK(role IN ('manager','office','followup','courier','warehouse'))");
   }
+  for (const sql of GO_LIVE_12_CLEANUP_SQL) await q(sql);
   for (const ix of INDEXES) await q(ix);
 }
 function migrateSqlite() {
@@ -615,6 +813,7 @@ function migrateSqlite() {
       COMMIT;
       PRAGMA foreign_keys=ON;`);
   }
+  for (const sql of GO_LIVE_12_CLEANUP_SQL) sqlite.exec(sql);
   for (const ix of INDEXES) sqlite.exec(ix);
 }
 
@@ -631,7 +830,7 @@ async function initPg() {
   let Pool;
   try { ({ Pool } = require('pg')); }
   catch (e) { throw new Error('DATABASE_URL مضبوط لكن حزمة pg غير مثبتة. شغّل npm install قبل النشر.'); }
-  pool = new Pool({ connectionString: DATABASE_URL, max: 5 });
+  pool = new Pool({ connectionString: DATABASE_URL, max: Math.max(1, Number(process.env.PG_POOL_MAX) || 5) });
   // مسار سريع للإقلاع البارد بعد اكتمال التهيئة: علامة النسخة لا تُكتب إلا بعد نجاح كل DDL.
   if (await pgSchemaIsCurrent(pool.query.bind(pool))) return;
   const client = await pool.connect();
@@ -678,15 +877,25 @@ async function init() {
 async function all(sql, params) {
   await init();
   params = params || [];
-  if (isPg) { const client = txContext.getStore() || pool; const r = await client.query(pgSql(sql), params); return r.rows; }
-  return sqlite.prepare(sql).all(...params);
+  if (isPg) {
+    const store = txContext.getStore();
+    if (store && store.client) { const r = DIAG ? await diagQuery(() => store.client.query(pgSql(sql), params), sql, store.client.processID) : await store.client.query(pgSql(sql), params); return r.rows; }
+    const r = DIAG ? await pgQueryDiag(pgSql(sql), params) : await pool.query(pgSql(sql), params);
+    return r.rows;
+  }
+  return DIAG ? diagSqlite(() => sqlite.prepare(sql).all(...params), sql) : sqlite.prepare(sql).all(...params);
 }
 async function get(sql, params) { const rows = await all(sql, params); return rows[0] || null; }
 async function run(sql, params) {
   await init();
   params = params || [];
-  if (isPg) { const client = txContext.getStore() || pool; const r = await client.query(pgSql(sql), params); return { changes: r.rowCount, lastInsertRowid: r.rows && r.rows[0] ? r.rows[0].id : null }; }
-  const r = sqlite.prepare(sql).run(...params);
+  if (isPg) {
+    const store = txContext.getStore();
+    if (store && store.client) { const r = DIAG ? await diagQuery(() => store.client.query(pgSql(sql), params), sql, store.client.processID) : await store.client.query(pgSql(sql), params); return { changes: r.rowCount, lastInsertRowid: r.rows && r.rows[0] ? r.rows[0].id : null }; }
+    const r = DIAG ? await pgQueryDiag(pgSql(sql), params) : await pool.query(pgSql(sql), params);
+    return { changes: r.rowCount, lastInsertRowid: r.rows && r.rows[0] ? r.rows[0].id : null };
+  }
+  const r = DIAG ? diagSqlite(() => sqlite.prepare(sql).run(...params), sql) : sqlite.prepare(sql).run(...params);
   return { changes: Number(r.changes), lastInsertRowid: Number(r.lastInsertRowid) };
 }
 async function insertId(sql, params) {
@@ -695,27 +904,79 @@ async function insertId(sql, params) {
 }
 async function exec(sql) {
   await init();
-  if (isPg) { await pool.query(sql); return; }
-  sqlite.exec(sql);
+  if (isPg) { if (DIAG) await pgQueryDiag(sql, []); else await pool.query(sql); return; }
+  if (DIAG) diagSqlite(() => sqlite.exec(sql), sql); else sqlite.exec(sql);
 }
+/* معاملات go-live-1.2: على Postgres إعادة محدودة عند الجمود/تعارض التسلسل
+   (40P01/40001) بمعاملة جديدة كاملة، وعلى SQLite تسلسل معاملات داخل العملية
+   مع BEGIN IMMEDIATE حتى لا تتداخل معاملتان على اتصال واحد. المعاملة
+   المتداخلة تنضم للخارجية بدل فتح معاملة ثانية. */
+const TX_MAX_ATTEMPTS = 3;
+function isRetryableTxError(e) { return !!e && (e.code === '40P01' || e.code === '40001'); }
+function retryableTxError(message) { const e = new Error(message || 'تغيرت مجموعة أقفال المعاملة؛ تُعاد المحاولة.'); e.code = '40001'; return e; }
+let sqliteTxChain = Promise.resolve();
 async function transaction(fn) {
   await init();
+  const existing = txContext.getStore();
+  if (existing) return fn(existing.tx);
   if (isPg) {
-    const client = await pool.connect();
-    const tx = {
-      all: async (sql, params) => (await client.query(pgSql(sql), params || [])).rows,
-      get: async (sql, params) => { const r = await client.query(pgSql(sql), params || []); return r.rows[0] || null; },
-      run: async (sql, params) => { const r = await client.query(pgSql(sql), params || []); return { changes: r.rowCount, lastInsertRowid: r.rows && r.rows[0] ? r.rows[0].id : null }; },
-      insertId: async (sql, params) => { const r = await client.query(pgSql(sql + ' RETURNING id'), params || []); return Number(r.rows[0].id); }
-    };
-    try { await client.query('BEGIN'); const out = await txContext.run(client, () => fn(tx)); await client.query('COMMIT'); return out; }
-    catch (e) { await client.query('ROLLBACK'); throw e; }
-    finally { client.release(); }
+    let lastErr = null;
+    for (let attempt = 1; attempt <= TX_MAX_ATTEMPTS; attempt++) {
+      let client;
+      if (DIAG) {
+        const rec = diagContext.getStore();
+        if (pool.waitingCount > diagGlobal.max_waiting) diagGlobal.max_waiting = pool.waitingCount;
+        if (rec && pool.waitingCount > rec.max_waiting) rec.max_waiting = pool.waitingCount;
+        const t0 = diagNow();
+        client = await pool.connect();
+        const pw = diagNow() - t0;
+        diagGlobal.pool_wait_ms += pw;
+        diagGlobal.tx_count++;
+        if (rec) { rec.pool_wait_ms += pw; rec.tx_count++; }
+      } else {
+        client = await pool.connect();
+      }
+      const tx = {
+        all: async (sql, params) => (await (DIAG ? diagQuery(() => client.query(pgSql(sql), params || []), sql, client.processID) : client.query(pgSql(sql), params || []))).rows,
+        get: async (sql, params) => { const r = await (DIAG ? diagQuery(() => client.query(pgSql(sql), params || []), sql, client.processID) : client.query(pgSql(sql), params || [])); return r.rows[0] || null; },
+        run: async (sql, params) => { const r = await (DIAG ? diagQuery(() => client.query(pgSql(sql), params || []), sql, client.processID) : client.query(pgSql(sql), params || [])); return { changes: r.rowCount, lastInsertRowid: r.rows && r.rows[0] ? r.rows[0].id : null }; },
+        insertId: async (sql, params) => { const r = await (DIAG ? diagQuery(() => client.query(pgSql(sql + ' RETURNING id'), params || []), sql, client.processID) : client.query(pgSql(sql + ' RETURNING id'), params || [])); return Number(r.rows[0].id); }
+      };
+      try {
+        if (DIAG) await diagQuery(() => client.query('BEGIN'), 'BEGIN', client.processID); else await client.query('BEGIN');
+        const out = await txContext.run({ client, tx }, () => fn(tx));
+        if (DIAG) await diagQuery(() => client.query('COMMIT'), 'COMMIT', client.processID); else await client.query('COMMIT');
+        return out;
+      } catch (e) {
+        try { if (DIAG) await diagQuery(() => client.query('ROLLBACK'), 'ROLLBACK', client.processID); else await client.query('ROLLBACK'); } catch (rollbackErr) { /* الاتصال يُحرَّر في finally */ }
+        lastErr = e;
+        if (DIAG && isRetryableTxError(e) && attempt < TX_MAX_ATTEMPTS) { diagGlobal.tx_retries++; const rec = diagContext.getStore(); if (rec) rec.tx_retries++; }
+        if (!isRetryableTxError(e) || attempt === TX_MAX_ATTEMPTS) throw e;
+      } finally { client.release(); }
+      await new Promise(resolve => setTimeout(resolve, attempt * 15));
+    }
+    throw lastErr;
   }
-  sqlite.exec('BEGIN');
-  const tx = { all, get, run, insertId };
-  try { const out = await fn(tx); sqlite.exec('COMMIT'); return out; }
-  catch (e) { sqlite.exec('ROLLBACK'); throw e; }
+  const enqueuedAt = DIAG ? diagNow() : 0;
+  const task = sqliteTxChain.then(async () => {
+    if (DIAG) {
+      /* انتظار تسلسل المعاملات على SQLite هو نظير انتظار القفل: معاملة واحدة
+         في كل مرة على الاتصال الوحيد. */
+      const wait = diagNow() - enqueuedAt;
+      diagGlobal.lock_wait_ms += wait;
+      diagGlobal.tx_count++;
+      const rec = diagContext.getStore();
+      if (rec) { rec.lock_wait_ms += wait; rec.tx_count++; }
+      diagSqlite(() => sqlite.exec('BEGIN IMMEDIATE'), 'BEGIN IMMEDIATE');
+    } else {
+      sqlite.exec('BEGIN IMMEDIATE');
+    }
+    const tx = { all, get, run, insertId };
+    try { const out = await txContext.run({ sqlite: true, tx }, () => fn(tx)); if (DIAG) diagSqlite(() => sqlite.exec('COMMIT'), 'COMMIT'); else sqlite.exec('COMMIT'); return out; }
+    catch (e) { try { if (DIAG) diagSqlite(() => sqlite.exec('ROLLBACK'), 'ROLLBACK'); else sqlite.exec('ROLLBACK'); } catch (rollbackErr) { /* لا معاملة مفتوحة */ } throw e; }
+  });
+  sqliteTxChain = task.then(() => undefined, () => undefined);
+  return task;
 }
 
 /* احتفاظ النسخ الاحتياطية 14 يومًا: حذف مجلدات النسخ الأقدم من مجلد النسخ. */
@@ -748,4 +1009,4 @@ async function backupLocal() {
   return { provider: 'sqlite', dir, db: target, pruned };
 }
 
-module.exports = { init, all, get, run, insertId, exec, transaction, backupLocal, pruneOldBackups, isPg, DB_PATH, SCHEMA_VERSION, pgSql, schemaSql, TABLES, INDEXES, PG_SEARCH_INDEXES, searchClause, get ftsReady() { return ftsReady; } };
+module.exports = { init, all, get, run, insertId, exec, transaction, retryableTxError, isRetryableTxError, backupLocal, pruneOldBackups, isPg, DB_PATH, SCHEMA_VERSION, pgSql, schemaSql, TABLES, INDEXES, PG_SEARCH_INDEXES, searchClause, diagnosticsEnabled: DIAG, runWithDiagnostics, currentDiagnosticsHeader, diagnosticsSnapshot, poolStats, get ftsReady() { return ftsReady; } };

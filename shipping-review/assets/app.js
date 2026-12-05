@@ -1019,7 +1019,7 @@ function renderEntryData() {
   $('#couriersList').innerHTML = (S.couriers || []).map(c => '<li>' + esc(c.name) + (c.phone ? ' — ' + phoneHtml(c.phone) : '') + '</li>').join('') || '<li>لا مناديب مفعّلون.</li>';
   $('#areasList').innerHTML = (S.areas || []).map(a => '<li>' + esc(a.name) + '<br><small>مندوب: ' + moneyHtml(a.courier_fee_base) + ' — شركة: ' + moneyHtml(a.company_profit_base) + (a.governorate ? ' — المحافظة: ' + esc(a.governorate) : '') + (a.sort_code ? ' — كود الفرز: ' + esc(a.sort_code) : '') + '</small> <button type="button" data-edit-area="' + a.id + '">تعديل</button></li>').join('') || '<li>لا مناطق بعد.</li>';
   $$('[data-edit-area]').forEach(b => b.onclick = () => areaEditFlow(Number(b.dataset.editArea)));
-  const merchantOptions = (S.merchants || []).map(m => '<option value="' + m.id + '">' + esc(m.name) + '</option>').join('');
+  const merchantOptions = (S.merchants || []).filter(m => Number(m.active === undefined ? 1 : m.active) !== 0).map(m => '<option value="' + m.id + '">' + esc(m.name) + '</option>').join('');
   const areaOptions = (S.areas || []).map(a => '<option value="' + a.id + '">' + esc(a.name) + '</option>').join('');
   preserveSelectValue(document.querySelector('#orderForm [name=merchant_id]'), merchantOptions);
   preserveSelectValue(document.querySelector('#orderForm [name=area_id]'), areaOptions);
@@ -1050,6 +1050,7 @@ function renderEntryData() {
   const sf = $('#settingsForm');
   if (sf && S.settings) Object.keys(S.settings).forEach(k => { if (sf.elements[k] && document.activeElement !== sf.elements[k]) sf.elements[k].value = S.settings[k]; });
   preserveSelectValue($('#importTemplate'), '<option value="">مطابقة تلقائية</option>' + (S.import_templates || []).map(t => '<option value="' + t.id + '">' + esc(t.name) + (t.merchant_name ? ' — ' + esc(t.merchant_name) : '') + '</option>').join(''));
+  preserveSelectValue($('#importMerchant'), '<option value="">راسل الشيت كما هو</option>' + merchantOptions);
   const auditActions = Array.from(new Set(Object.keys(ACTION_LABELS).concat((S.audit || []).map(a => a.action).filter(Boolean))));
   preserveSelectValue($('#auditActionFilter'), '<option value="">كل الحركات</option>' + auditActions.map(a => '<option value="' + esc(a) + '">' + esc(actionLabel(a)) + '</option>').join(''));
   updateOrderFeePreview(false);
@@ -1120,9 +1121,10 @@ function updateOrderFeePreview() {
   const entered = String(codInput.value || '').trim();
   const pricing = ShippingCalc.effectiveAreaPricing(area, customPriceFor(form.elements.merchant_id.value, area.id));
   const m = ShippingCalc.computeOrderMoney({ cod_amount: numVal(entered), status: 'delivered', multiplier: form.elements.multiplier.value, extraBearer: form.elements.extra_bearer.value }, pricing);
-  $('#orderFeePreview').innerHTML = (form.elements.prepaid && form.elements.prepaid.checked ? 'مدفوع مسبقًا — لا يُحصَّل من العميل.<br>' : entered === '' ? '<span class="warn">اكتب مبلغ التحصيل صراحة أو علّم «مدفوع مسبقًا».</span><br>' : 'مبلغ التحصيل المكتوب: ' + moneyHtml(numVal(entered)) + '<br>') +
+  $('#orderFeePreview').innerHTML = '<strong>تقديري قبل الحفظ:</strong> ' + (form.elements.prepaid && form.elements.prepaid.checked ? 'مدفوع مسبقًا — لا يُحصَّل من العميل.<br>' : entered === '' ? '<span class="warn">اكتب مبلغ التحصيل صراحة أو علّم «مدفوع مسبقًا».</span><br>' : 'مبلغ التحصيل المكتوب: ' + moneyHtml(numVal(entered)) + '<br>') +
     'أجرة المندوب: ' + moneyHtml(m.courier_fee) + ' — ربح الشركة: ' + moneyHtml(m.company_profit) + ' — خدمة المكتب: ' + moneyHtml(m.office_service_fee) +
-    (pricing.is_custom ? '<br><strong>سعر خاص لهذا الراسل في هذه المنطقة.</strong>' : '') + (m.warning ? '<br><span class="warn">' + esc(m.warning) + '</span>' : '');
+    (pricing.is_custom ? '<br><strong>سعر خاص لهذا الراسل في هذه المنطقة.</strong>' : '') + (m.warning ? '<br><span class="warn">' + esc(m.warning) + '</span>' : '') +
+    '<br><small>الأرقام النهائية هي أرقام الخادم بعد الحفظ.</small>';
 }
 
 function orderSearchText(o) {
@@ -2580,14 +2582,15 @@ async function courierStatusFlow(orderId, status, btn) {
     return;
   }
   if (status === 'partial') {
-    const body = '<p>الشحنة ' + codeHtml(o.code) + ' — قيمة التحصيل الكاملة: ' + moneyHtml(o.cod_amount) + '</p>' +
+    const body = '<p>الشحنة ' + codeHtml(o.code) + ' — قيمة التحصيل الكاملة: ' + moneyHtml(o.cod_amount) + (o.prepaid ? ' — مدفوعة مسبقًا، المحصل صفر' : '') + '</p>' +
       '<label>المحصل فعليًا <input name="actual_collected_amount" inputmode="decimal" required placeholder="المبلغ المستلم"></label>' +
       '<label>وصف الجزء الراجع <input name="returnedPartDesc" required placeholder="ما الذي سيعود للمخزن؟"></label>';
     await showModal({ title: 'تسليم جزئي', bodyHtml: body, confirmText: 'تسجيل التسليم الجزئي', validate: v => {
       const amt = numVal(v.actual_collected_amount);
       if (v.actual_collected_amount === '' || amt < 0) return 'اكتب المبلغ المحصل فعليًا.';
-      if (amt === 0) return 'المحصل صفر يعني مرتجعًا؛ استخدم زر «مرتجع».';
-      if (amt >= numVal(o.cod_amount)) return 'المحصل الكامل يعني تسليمًا كاملًا؛ استخدم زر «تم التسليم».';
+      if (o.prepaid && amt !== 0) return 'الشحنة مدفوعة مسبقًا ولا تحصيل عليها؛ اكتب صفرًا.';
+      if (!o.prepaid && amt === 0) return 'المحصل صفر يعني مرتجعًا؛ استخدم زر «مرتجع».';
+      if (!o.prepaid && amt >= numVal(o.cod_amount)) return 'المحصل الكامل يعني تسليمًا كاملًا؛ استخدم زر «تم التسليم».';
       if (!String(v.returnedPartDesc || '').trim()) return 'وصف الجزء الراجع مطلوب.';
       return '';
     }, onConfirm: async values => { await recordCourierStatus(o, 'partial', btn, values); } });
@@ -2751,6 +2754,7 @@ const IMPORT_FIELDS = [
   { id: 'phone', label: 'هاتف العميل', aliases: ['phone', 'رقم التليفون', 'التليفون', 'تليفون', 'موبايل', 'mobile', 'رقم الهاتف'] },
   { id: 'address', label: 'العنوان', aliases: ['address', 'العنوان', 'عنوان'] },
   { id: 'merchant_name', label: 'الراسل', aliases: ['merchant_name', 'الراسل', 'راسل', 'الحساب', 'المرسل', 'sender', 'merchant'] },
+  { id: 'merchant_id', label: 'كود الراسل', aliases: ['merchant_id', 'كود الراسل', 'رقم الراسل', 'merchant code'] },
   { id: 'area_name', label: 'المنطقة', aliases: ['area_name', 'المدينة', 'المحافظة', 'المنطقة', 'المسار', 'city', 'area'] },
   { id: 'cod_amount', label: 'قيمة التحصيل', aliases: ['cod_amount', 'السعر', 'تحصيل نقدي', 'التحصيل', 'المبلغ', 'price', 'cod'] },
   { id: 'prepaid', label: 'مدفوع مسبقًا', aliases: ['prepaid', 'مدفوع مسبقًا', 'مدفوع مسبقا', 'مدفوع مقدمًا', 'حالة الدفع'] },
@@ -2824,7 +2828,16 @@ function validateImportRows(mapped) {
     else if (prepaidFlag && effectiveCod > 0) errors.push('لا يجتمع مبلغ تحصيل موجب مع «مدفوع مسبقًا».');
     else if (!prepaidFlag && !(effectiveCod > 0)) errors.push('مبلغ التحصيل صفر دون علامة «مدفوع مسبقًا».');
     if (!String(row.customer_name || '').trim()) warnings.push('اسم العميل غير موجود.');
-    if (!String(row.merchant_name || '').trim()) warnings.push('الراسل غير موجود.');
+    /* الراسل بالاختيار من القائمة أو بالكود أو باسم مطابق؛ غير المتطابق خطأ مانع لا إنشاء تلقائي. */
+    const activeMerchants = (S.merchants || []).filter(m => Number(m.active === undefined ? 1 : m.active) !== 0);
+    const chosenMerchantId = Number((document.querySelector('#importMerchant') || {}).value || 0);
+    const rowMerchantId = String(row.merchant_id || '').trim();
+    const rowMerchantName = String(row.merchant_name || '').trim();
+    if (chosenMerchantId) { /* اختيار القائمة يحسم راسل الملف كله */ }
+    else if (rowMerchantId) { if (!activeMerchants.some(m => Number(m.id) === Number(rowMerchantId))) errors.push('كود الراسل غير موجود في القائمة: ' + rowMerchantId + '.'); }
+    else if (rowMerchantName) { if (!activeMerchants.some(m => String(m.name).trim() === rowMerchantName)) errors.push('راسل غير موجود في القائمة: ' + rowMerchantName + ' — أضفه من شاشة الرواسل أولًا أو اختر راسلًا قائمًا.'); }
+    else warnings.push('الراسل غير موجود.');
+    if ([row.customer_name, row.address, row.merchant_name, row.area_name].some(v => String(v || '').includes('�'))) errors.push('نص مشوه الترميز (�)؛ صحح الملف قبل الحفظ.');
     if (!String(row.area_name || '').trim()) warnings.push('المنطقة غير موجودة.');
     if (!(numVal(row.multiplier) > 0)) errors.push('معامل أجرة المندوب غير صالح.');
     return { row: idx + 2, data: row, errors, warnings, valid: errors.length === 0, effectiveCod };
@@ -2851,7 +2864,7 @@ function renderImportPreview() {
   const valid = importState.validation.filter(x => x.valid);
   const invalid = importState.validation.filter(x => !x.valid);
   const warningRows = importState.validation.filter(x => x.warnings.length);
-  preview.innerHTML = '<p>الملف: <span class="num" dir="ltr">' + esc(importState.fileName) + '</span> — الصفوف: ' + numHtml(importState.validation.length) + ' — الصالحة للاعتماد: ' + numHtml(valid.length) + ' — الموقوفة بسبب أخطاء: ' + numHtml(invalid.length) + '</p>' +
+  preview.innerHTML = '<p>' + (importState.serverValidated ? '<strong>أرقام الخادم:</strong> ' : '<strong>تقديري قبل تحقق الخادم:</strong> ') + 'الملف: <span class="num" dir="ltr">' + esc(importState.fileName) + '</span> — الصفوف: ' + numHtml(importState.validation.length) + ' — الصالحة للاعتماد: ' + numHtml(valid.length) + ' — الموقوفة بسبب أخطاء: ' + numHtml(invalid.length) + '</p>' +
     '<div class="table-wrap"><table class="responsive-table"><thead><tr><th>الصف</th><th>الكود</th><th>العميل</th><th>الهاتف</th><th>الراسل</th><th>المنطقة</th><th>قيمة التحصيل</th><th>النتيجة</th></tr></thead><tbody>' +
     importState.validation.slice(0, 10).map(x => '<tr><td data-label="الصف">' + numHtml(x.row) + '</td><td data-label="الكود">' + codeHtml(x.data.code || '—') + '</td><td data-label="العميل">' + esc(x.data.customer_name || '—') + '</td><td data-label="الهاتف">' + phoneHtml(normalizePhone(x.data.phone) || x.data.phone || '') + '</td><td data-label="الراسل">' + esc(x.data.merchant_name || '—') + '</td><td data-label="المنطقة">' + esc(x.data.area_name || '—') + '</td><td data-label="قيمة التحصيل">' + moneyHtml(x.effectiveCod ?? x.data.cod_amount) + '</td><td data-label="النتيجة">' + (x.valid ? '<span class="badge badge-ok">صالح</span>' : '<span class="badge badge-red">يوجد خطأ</span>') + (x.warnings.length ? ' <span class="badge badge-pending">تنبيه</span>' : '') + '</td></tr>').join('') +
     '</tbody></table></div><p class="muted">تُعرض أول عشرة صفوف بعد المطابقة. الصفوف ذات الأخطاء المانعة لن تُرسل عند الاعتماد.</p>';
@@ -2860,7 +2873,7 @@ function renderImportPreview() {
     x.errors.forEach(e => issues.push('<li>الصف ' + numHtml(x.row) + ': ' + esc(e) + '</li>'));
     x.warnings.forEach(w => issues.push('<li>الصف ' + numHtml(x.row) + ' — تنبيه: ' + esc(w) + '</li>'));
   });
-  errorsBox.innerHTML = '<h4>تقرير الأخطاء والتنبيهات</h4><p>أخطاء مانعة في ' + numHtml(invalid.length) + ' صف — تنبيهات في ' + numHtml(warningRows.length) + ' صف.</p>' + (importState.serverError ? '<p class="warn">تعذر تحقق الخادم: ' + esc(importState.serverError) + ' — المعاينة المحلية ظاهرة مؤقتًا.</p>' : '') + (invalid.length ? '<div class="card-actions"><button type="button" id="downloadRejected">تنزيل الصفوف المرفوضة CSV</button></div>' : '') + (issues.length ? '<ul class="issue-list">' + issues.slice(0, 80).join('') + '</ul>' + (issues.length > 80 ? '<p class="muted">توجد ملاحظات إضافية غير معروضة في القائمة المختصرة.</p>' : '') : '<p>لا توجد أخطاء أو تنبيهات في الصفوف المعروضة للفحص.</p>');
+  errorsBox.innerHTML = '<h4>تقرير الأخطاء والتنبيهات</h4><p>أخطاء مانعة في ' + numHtml(invalid.length) + ' صف — تنبيهات في ' + numHtml(warningRows.length) + ' صف.</p>' + (importState.serverError ? '<p class="warn">تعذر تحقق الخادم: ' + esc(importState.serverError) + ' — المعاينة المحلية تقديرية وظاهرة مؤقتًا.</p>' : '') + (invalid.length ? '<div class="card-actions"><button type="button" id="downloadRejected">تنزيل الصفوف المرفوضة CSV</button></div>' : '') + (issues.length ? '<ul class="issue-list">' + issues.slice(0, 80).join('') + '</ul>' + (issues.length > 80 ? '<p class="muted">توجد ملاحظات إضافية غير معروضة في القائمة المختصرة.</p>' : '') : '<p>لا توجد أخطاء أو تنبيهات في الصفوف المعروضة للفحص.</p>');
   const dlBtn = $('#downloadRejected');
   if (dlBtn) dlBtn.onclick = downloadRejectedRows;
   runBtn.disabled = valid.length === 0;
@@ -2885,6 +2898,8 @@ function downloadRejectedRows() {
 }
 function refreshImportValidation() {
   if (!importState) return;
+  importState.serverValidated = false;
+  importState.serverError = '';
   importState.mapped = importState.rows.map(cells => mapImportRow(importState.headers, cells, importState.mapping));
   importState.validation = validateImportRows(importState.mapped);
   renderImportPreview();
@@ -2895,12 +2910,14 @@ async function fetchServerImportPreview() {
   const seq = ++importPreviewSeq;
   const snapshot = importState;
   try {
-    const r = await ApiClient.post('/api/import/preview', { headers: snapshot.headers, rows: snapshot.rows, mapping: snapshot.mapping });
+    const r = await ApiClient.post('/api/import/preview', { headers: snapshot.headers, rows: snapshot.rows, mapping: snapshot.mapping, merchant_id: Number((document.querySelector('#importMerchant') || {}).value || 0) || undefined });
     if (seq !== importPreviewSeq || importState !== snapshot || !Array.isArray(r.rows)) return;
     snapshot.validation = snapshot.validation.map((x, i) => {
       const s = r.rows[i] || {};
       return { ...x, errors: s.errors || x.errors, warnings: s.warnings || x.warnings, valid: s.valid !== undefined ? !!s.valid : x.valid, effectiveCod: s.cod_amount !== undefined ? s.cod_amount : x.effectiveCod };
     });
+    snapshot.serverValidated = true;
+    snapshot.serverError = '';
     renderImportPreview();
   } catch (e) {
     if (e.status === 401) handleSessionExpired();
@@ -2957,7 +2974,7 @@ async function runImportFlow() {
   if (!validRows.length) return toast('لا توجد صفوف صالحة للاستيراد.', true);
   await confirmAction('تأكيد اعتماد الاستيراد', '<p>سيُستورد ' + numHtml(validRows.length) + ' صف صالح من الملف <span class="num" dir="ltr">' + esc(importState.fileName) + '</span>.</p><p>الصفوف ذات الأخطاء المانعة لن تُرسل.</p>', 'اعتماد الاستيراد', async () => {
     await withButtonLock(btn, async () => {
-      const r = await ApiClient.post('/api/import/rows', { headers: importState.headers, rows: validRows, mapping: importState.mapping, save_template_name: $('#importTemplateName').value || '' });
+      const r = await ApiClient.post('/api/import/rows', { headers: importState.headers, rows: validRows, mapping: importState.mapping, merchant_id: Number((document.querySelector('#importMerchant') || {}).value || 0) || undefined, save_template_name: $('#importTemplateName').value || '' });
       $('#importMsg').textContent = 'اكتمل الاستيراد: أُنشئ ' + r.created + ' شحنة وتُخطي ' + r.skipped + ' صف' + ((r.rejected_rows || []).length ? ' — صفوف رفضها الخادم: ' + r.rejected_rows.length + ' (راجع تقرير الأخطاء قبل الاستيراد التالي)' : '') + ((r.warnings || []).length ? ' — ملاحظات الخادم: ' + r.warnings.join('، ') : '') + '.';
       importState = null;
       $('#importFile').value = '';
@@ -3696,6 +3713,8 @@ function bindEvents() {
     importState.mapping = (tid && templateMapping(tid)) || autoImportMapping(importState.headers);
     refreshImportValidation();
   });
+  const importMerchantSel = $('#importMerchant');
+  if (importMerchantSel) importMerchantSel.addEventListener('change', () => { if (importState) refreshImportValidation(); });
   $('#runImport').onclick = runImportFlow;
   $('#settingsForm').onsubmit = async e => {
     e.preventDefault();

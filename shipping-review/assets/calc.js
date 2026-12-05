@@ -98,11 +98,37 @@
     return digits;
   }
 
+  /* لقطة سياسة مجمدة على الشحنة في return_snapshot:
+     partial:free|charged عند حدث التسليم الجزئي، return:free|charged عند
+     انتقال الشحنة لمرتجع ميداني/رفض تهرب لمرتجع، evasion:full|half|none
+     عند إنشاء طلب التهرب (الاعتماد يفعّلها والرفض يلغيها/يستبدلها)،
+     والقيم القديمة free|charged وحدها تعني تحويل مؤجل بالمخزن لمرتجع نهائي
+     لحظة التحويل. تغيير سياسة الراسل/الشركة بعد الحدث لا يغيّر الحساب. */
+  function parsePolicySnapshot(raw) {
+    var s = String(raw || '').trim();
+    if (s === 'free' || s === 'charged') return { kind: 'conversion', mode: s, raw: s };
+    var m = s.match(/^(partial|return|evasion):(free|charged|full|half|none)$/);
+    if (!m) return { kind: '', mode: '', raw: s };
+    if ((m[1] === 'partial' || m[1] === 'return') && m[2] !== 'free' && m[2] !== 'charged') return { kind: '', mode: '', raw: s };
+    if (m[1] === 'evasion' && m[2] !== 'full' && m[2] !== 'half' && m[2] !== 'none') return { kind: '', mode: '', raw: s };
+    return { kind: m[1], mode: m[2], raw: s };
+  }
+  function policySnapshotOf(order) {
+    return parsePolicySnapshot(order && (order.return_snapshot || order.policy_snapshot || order.returnSnapshot));
+  }
+  function isValidPolicySnapshotFor(status, raw) {
+    var snap = parsePolicySnapshot(raw);
+    if (status === 'partial') return snap.kind === 'partial';
+    if (status === 'returned') return snap.kind === 'return' || snap.kind === 'conversion';
+    if (status === 'evasion') return snap.kind === 'evasion';
+    return false;
+  }
+
   // order: {cod_amount, actual_collected_amount, status, multiplier, extraBearer,
   //         evasionApproved, is_exchange, exchange_received,
   //         frozen_courier_fee_base, frozen_company_profit_base,
   //         frozen_courier_fee, frozen_office_service, frozen_company_profit,
-  //         delivery_channel}
+  //         delivery_channel, return_snapshot}
   // area:  {courier_fee_base, company_profit_base}
   // التجميد المالي: إن وُجدت قيم مجمدة على الشحنة فهي المرجع، وتعديل أسعار
   // المنطقة لاحقًا لا يغيّر حسابات الشحنات القائمة ولا التقفيلات والكشوف.
@@ -160,19 +186,53 @@
       }
     } else if (status === 'partial') {
       actualCollected = round2(num(order.actual_collected_amount));
-      courierDue = courierFee;
-      officeCharged = officeServiceFee;
-      companyEarned = companyProfit;
-    } else if (status === 'evasion') {
-      actualCollected = 0;
-      if (order.evasionApproved) {
+      var partialSnap = policySnapshotOf(order);
+      if (partialSnap.kind === 'partial' && partialSnap.mode === 'free') {
+        courierDue = 0;
+        officeCharged = 0;
+        companyEarned = 0;
+      } else {
+        /* بلا لقطة (حساب أساسي/بيانات قديمة قبل التجميد) يبقى التقسيم المشحون؛
+           الخادم يطبق سياسة الراسل الحالية كاحتياطي قديم فقط، والشحنات الجديدة
+           تحمل partial:free|charged منذ حدث الجزئي. */
         courierDue = courierFee;
         officeCharged = officeServiceFee;
         companyEarned = companyProfit;
+      }
+    } else if (status === 'returned') {
+      actualCollected = 0;
+      var returnSnap = policySnapshotOf(order);
+      if (returnSnap.kind === 'conversion') {
+        courierDue = 0;
+        officeCharged = returnSnap.mode === 'charged' ? officeServiceFee : 0;
+        companyEarned = returnSnap.mode === 'charged' ? companyProfit : 0;
+      } else if (returnSnap.kind === 'return' && returnSnap.mode === 'charged' && (order.incident_scope || order.incidentScope) !== 'warehouse') {
+        courierDue = courierFee;
+        officeCharged = officeServiceFee;
+        companyEarned = companyProfit;
+      }
+    } else if (status === 'evasion') {
+      actualCollected = 0;
+      var evasionSnap = policySnapshotOf(order);
+      var evasionMode = evasionSnap.kind === 'evasion' ? evasionSnap.mode : 'full';
+      if (order.evasionApproved) {
+        if (evasionMode === 'none') {
+          courierDue = 0;
+          officeCharged = 0;
+          companyEarned = 0;
+        } else if (evasionMode === 'half') {
+          courierDue = round2(courierFee / 2);
+          officeCharged = officeServiceFee;
+          companyEarned = round2(officeCharged - courierDue);
+        } else {
+          courierDue = courierFee;
+          officeCharged = officeServiceFee;
+          companyEarned = companyProfit;
+        }
       } else if (order.evasionRejected) {
         courierPending = 0;
       } else {
-        courierPending = courierFee;
+        courierPending = evasionMode === 'none' ? 0 : (evasionMode === 'half' ? round2(courierFee / 2) : courierFee);
       }
     } else if (status === 'lost' || status === 'damaged') {
       /* مفقود/تالف رسمي: لا تحصيل ولا خدمة مكتب. الشركة تتحمل = تعويض للراسل
@@ -201,7 +261,8 @@
        الحالة الأصلية تبقى كما هي فلا يتغير تحصيل المندوب ولا عمولته ولا مطلوب توريده؛
        التعويض يُضاف لصافي الراسل ويُخصم من ربح الشركة، فيظهر في الكشف دون مساس
        بتقفيلة المندوب. لا خصم على المندوب في الحادثة المخزنية أبدًا. */
-    if ((order.incident_scope || order.incidentScope) === 'warehouse' && (order.incident_type || order.incidentType)) {
+    var conversionReturn = status === 'returned' && policySnapshotOf(order).kind === 'conversion';
+    if (!conversionReturn && (order.incident_scope || order.incidentScope) === 'warehouse' && (order.incident_type || order.incidentType)) {
       var whBearer = order.incident_bearer || order.incidentBearer || 'company';
       compensation = whBearer === 'source' ? 0 : round2(num(order.incident_amount));
       courierDeduction = 0;
@@ -227,6 +288,9 @@
       courier_net_due: round2(courierDue - courierDeduction),
       compensation: round2(compensation),
       merchant_net: merchantNet,
+      policy_snapshot: policySnapshotOf(order).raw,
+      policy_snapshot_kind: policySnapshotOf(order).kind,
+      policy_snapshot_mode: policySnapshotOf(order).mode,
       warning: warning
     };
   }
@@ -343,10 +407,19 @@
     if (data.actual_collected_amount === undefined || data.actual_collected_amount === null || data.actual_collected_amount === '') return { ok: false, error: 'المحصل فعليًا إلزامي في التسليم الجزئي.' };
     var collected = round2(num(data.actual_collected_amount));
     var cod = round2(num(order.cod_amount));
-    if (!(collected > 0 && collected < cod)) return { ok: false, error: 'المحصل في التسليم الجزئي يجب أن يكون أكبر من صفر وأقل من قيمة البوليصة (' + cod + '). صفر يعني مرتجعًا، والقيمة الكاملة تعني تسليمًا كاملًا.' };
+    var prepaid = order.prepaid === true || order.prepaid === 1 || order.prepaid === '1' || order.prepaid === 'true';
+    if (collected < 0) return { ok: false, error: 'المحصل في التسليم الجزئي لا يمكن أن يكون سالبًا.' };
+    if (prepaid) {
+      if (collected !== 0) return { ok: false, error: 'الشحنة مدفوعة مسبقًا ولا تحصيل عليها؛ المحصل في التسليم الجزئي يجب أن يكون صفرًا.' };
+    } else if (!(collected > 0 && collected < cod)) {
+      return { ok: false, error: 'المحصل في التسليم الجزئي يجب أن يكون أكبر من صفر وأقل من قيمة البوليصة (' + cod + '). صفر يعني مرتجعًا، والقيمة الكاملة تعني تسليمًا كاملًا.' };
+    }
     if (!String(data.returnedPartDesc || '').trim() && !String(data.returnedPartPhoto || '').trim()) return { ok: false, error: 'وصف أو صورة الجزء المرتجع إلزامي.' };
     if (isSettled(order)) return { ok: false, error: 'الشحنة مُسوّاة (SETTLED) ولا تُعدّل.' };
     order.status = 'partial';
+    var partialSnapIn = parsePolicySnapshot(data.policy_snapshot || data.return_snapshot);
+    if (partialSnapIn.kind === 'partial') order.return_snapshot = partialSnapIn.raw;
+    else if (!isValidPolicySnapshotFor('partial', order.return_snapshot)) order.return_snapshot = order.return_snapshot || '';
     order.actual_collected_amount = round2(num(data.actual_collected_amount));
     order.partialReturnedDesc = String(data.returnedPartDesc || '').trim();
     order.partialReturnedPhoto = String(data.returnedPartPhoto || '').trim();
@@ -364,6 +437,7 @@
       return { ok: true, status: 'evasion' };
     }
     order.evasionApproved = false; order.evasionRejected = true;
+    order.return_snapshot = '';
     order.status = rejectTarget === 'returned' ? 'returned' : 'postponed';
     if (order.status === 'postponed') order.postponeCount = (order.postponeCount || 0) + 1;
     return { ok: true, status: order.status };
@@ -722,7 +796,7 @@
     ROLES: ROLES, num: num, round2: round2, normalizePhone: normalizePhone,
     shouldIgnoreScan: shouldIgnoreScan, normalizeScanInput: normalizeScanInput, createScanQueue: createScanQueue, freezeFromArea: freezeFromArea, effectiveAreaPricing: effectiveAreaPricing,
     code128Values: code128Values, code128Modules: code128Modules, code128Svg: code128Svg,
-    computeOrderMoney: computeOrderMoney, isParcelAccounted: isParcelAccounted, warehouseParcels: warehouseParcels,
+    computeOrderMoney: computeOrderMoney, parsePolicySnapshot: parsePolicySnapshot, policySnapshotOf: policySnapshotOf, isValidPolicySnapshotFor: isValidPolicySnapshotFor, isParcelAccounted: isParcelAccounted, warehouseParcels: warehouseParcels,
     tripClosing: tripClosing, markTripEditedAfterClose: markTripEditedAfterClose, tripEditBadge: tripEditBadge,
     merchantStatementRows: merchantStatementRows, findDuplicates: findDuplicates, mergeCourierRouteOrder: mergeCourierRouteOrder,
     isSettled: isSettled, tripStatus: tripStatus, courierFrozen: courierFrozen,
