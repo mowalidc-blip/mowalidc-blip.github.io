@@ -1795,52 +1795,72 @@ async function latestTripLink(orderId) {
 async function assignOrder(tid, oid) { return (await assignOrdersBatch(tid, [oid])).assigned === 1; }
 /* بوليصة لكل قطعة تحمل code-i؛ المسح يطبّع اللاحقة لكود الشحنة الأساسي.
    التطابق التام أولًا حتى لا تُبتلع أكواد أساسية تنتهي برقم. */
-async function findOrderByScannedCode(code) {
+/* حسم الباركود الخارجي: لا يُؤخذ أول صف مطابق أبدًا. نشطة واحدة تُستخدم؛
+   لا نشطة ومنتهية واحدة تعني شحنة مقفولة؛ لا نشطة وعدة منتهية تعني خطأ
+   صريحًا بالقائمة. الباركود يُعاد استخدامه بعد انتهاء الشحنة، فالتعدد
+   بين المنتهية متوقع ولا يجوز حسمه بترتيب الصفوف. */
+function isActiveBarcodeOrder(r) { return Number(r.settled || 0) === 0 && r.custody_status !== 'closed' && !r.handed_to_sender_at; }
+function externalMatchSummary(r) {
+  return { id: r.id, code: r.code, status: r.status, custody_status: r.custody_status, settled: Number(r.settled || 0), external_ref: r.external_ref || '' };
+}
+function resolveExternalMatches(matches) {
+  const active = matches.filter(isActiveBarcodeOrder);
+  if (active.length === 1) return { kind: 'order', order: active[0], via: 'external' };
+  if (active.length > 1) return { kind: 'external_ambiguous', matches: active, code: 409, error: 'الكود مرتبط بأكتر من شحنة نشطة: ' + active.map(r => r.code).join(', ') + '؛ لم يُختر أي منها.' };
+  if (matches.length === 1) return { kind: 'external_finished', order: matches[0], matches, code: 409, error: 'الشحنة مقفولة/منتهية (' + matches[0].code + ')؛ الباركود الخارجي لا يصلح لعملية جديدة.' };
+  if (matches.length > 1) return { kind: 'external_ambiguous', matches, code: 409, error: 'الكود مرتبط بأكتر من شحنة منتهية: ' + matches.map(r => r.code).join(', ') + '؛ لم يُختر أي منها.' };
+  return { kind: 'unknown' };
+}
+function resolveScannedRows(scanned, rows) {
+  const exact = rows.find(r => String(r.code) === scanned);
+  if (exact) return { kind: 'order', order: exact, via: 'code' };
+  const externals = rows.filter(r => r.external_ref && String(r.external_ref) === scanned);
+  if (externals.length) return resolveExternalMatches(externals);
+  const m = scanned.match(/^(.*)-(\d+)$/);
+  if (!m) return { kind: 'unknown' };
+  const baseCode = m[1];
+  const idx = Number(m[2]);
+  const baseInternal = rows.find(r => String(r.code) === baseCode);
+  if (baseInternal) return idx >= 1 && idx <= Math.max(1, Number(baseInternal.pieces_count) || 1) ? { kind: 'order', order: baseInternal, via: 'piece' } : { kind: 'unknown' };
+  const baseExternals = rows.filter(r => r.external_ref && String(r.external_ref) === baseCode);
+  if (baseExternals.length) return resolveExternalMatches(baseExternals);
+  return { kind: 'unknown' };
+}
+async function resolveScannedCode(code) {
   const scanned = C.normalizeScanInput(String(code || '').trim()).trim();
+  if (!scanned) return { kind: 'unknown' };
   const m = scanned.match(/^(.*)-(\d+)$/);
   const baseCode = m ? m[1] : '';
-  /* رحلة واحدة للكود التام والباركود الخارجي وكود الأساس، والأولوية تُحسم
-     في الذاكرة بنفس ترتيب الاستعلامات المنفصلة: التام، ثم الخارجي مفضلًا
-     النشط، ثم الأساس لقطعة مرقمة. */
+  /* رحلة واحدة للكود التام والباركود الخارجي وكود الأساس، والحسم في
+     الذاكرة: التام، ثم الخارجي بقاعدة النشطة/المنتهية/المتعددة، ثم
+     الأساس لقطعة مرقمة. */
   const rows = await DB.all("SELECT * FROM orders WHERE code=? OR (external_ref=? AND external_ref<>'')" + (baseCode ? " OR code=? OR (external_ref=? AND external_ref<>'')" : ''),
     baseCode ? [scanned, scanned, baseCode, baseCode] : [scanned, scanned]);
-  const exact = rows.find(r => String(r.code) === scanned);
-  if (exact) return exact;
-  const externals = rows.filter(r => r.external_ref && String(r.external_ref) === scanned);
-  if (externals.length) {
-    const isActive = r => Number(r.settled || 0) === 0 && r.custody_status !== 'closed' && !r.handed_to_sender_at;
-    externals.sort((a, b) => (isActive(a) === isActive(b) ? Number(b.id) - Number(a.id) : isActive(a) ? -1 : 1));
-    return externals[0];
-  }
-  if (!m) return null;
-  const base = rows.find(r => String(r.code) === baseCode) || rows.find(r => r.external_ref && String(r.external_ref) === baseCode);
-  if (!base) return null;
-  const idx = Number(m[2]);
-  return idx >= 1 && idx <= Math.max(1, Number(base.pieces_count) || 1) ? base : null;
+  return resolveScannedRows(scanned, rows);
 }
-async function ordersByScannedCodes(codes) {
-  const map = new Map();
+async function findOrderByScannedCode(code) {
+  const resolved = await resolveScannedCode(code);
+  return resolved.kind === 'order' ? resolved.order : null;
+}
+async function scannedCodeResolutions(codes) {
+  const resolutions = new Map();
   const list = [...new Set((codes || []).map(c => C.normalizeScanInput(String(c).trim()).trim()).filter(Boolean))];
   /* رحلة واحدة لكل دفعة: الأكواد التامة والخارجية وأكواد أساس القطع في
-     استعلام واحد، والأولوية (تام ثم خارجي نشط ثم أساس) تُحسم في الذاكرة. */
+     استعلام واحد، وحسم كل كود بقاعدة الباركود الخارجي في الذاكرة. */
   for (let i = 0; i < list.length; i += 200) {
     const chunk = list.slice(i, i + 200);
-    const chunkSet = new Set(chunk);
     const bases = [...new Set(chunk.map(c => (c.match(/^(.*)-(\d+)$/) || [])[1]).filter(Boolean))];
     const keys = [...new Set([...chunk, ...bases])];
-    const rows = await DB.all('SELECT * FROM orders WHERE code IN (' + placeholders(keys.length) + ") OR (external_ref IN (" + placeholders(keys.length) + ") AND external_ref<>'') ORDER BY CASE WHEN " + ACTIVE_BARCODE_SQL + ' THEN 0 ELSE 1 END, id DESC', [...keys, ...keys]);
-    rows.forEach(r => { if (chunkSet.has(String(r.code))) map.set(String(r.code), r); });
-    rows.forEach(r => { if (r.external_ref && chunkSet.has(String(r.external_ref)) && !map.has(String(r.external_ref))) map.set(String(r.external_ref), r); });
-    const byBase = new Map();
-    rows.forEach(r => { if (!byBase.has(String(r.code))) byBase.set(String(r.code), r); });
-    rows.forEach(r => { if (r.external_ref && !byBase.has(String(r.external_ref))) byBase.set(String(r.external_ref), r); });
-    for (const c of chunk) {
-      if (map.has(c)) continue;
-      const m = c.match(/^(.*)-(\d+)$/);
-      const base = m && byBase.get(m[1]);
-      if (base && Number(m[2]) >= 1 && Number(m[2]) <= Math.max(1, Number(base.pieces_count) || 1)) map.set(c, base);
-    }
+    const rows = await DB.all('SELECT * FROM orders WHERE code IN (' + placeholders(keys.length) + ") OR (external_ref IN (" + placeholders(keys.length) + ") AND external_ref<>'')", [...keys, ...keys]);
+    for (const c of chunk) resolutions.set(c, resolveScannedRows(c, rows));
   }
+  return resolutions;
+}
+async function ordersByScannedCodes(codes) {
+  const resolutions = await scannedCodeResolutions(codes);
+  const map = new Map();
+  resolutions.forEach((resolved, code) => { if (resolved.kind === 'order') map.set(code, resolved.order); });
+  map.resolutions = resolutions;
   return map;
 }
 /* تتبع القطع: كل قطعة تُمسح في مرحلتها (intake استلام أول، return رجوع، assign إسناد).
@@ -3270,7 +3290,9 @@ async function api(req, res, url) {
     if (!courier) return err(res, 400, 'مندوب غير صالح أو معطّل.');
     const shortages = await openParcelShortagesForCourier(courierId);
     if (shortages.length) return err(res, 400, parcelShortageMessage(shortages));
-    const order = await findOrderByScannedCode(code);
+    const resolved = await resolveScannedCode(code);
+    if (resolved.error) return send(res, resolved.code || 409, { ok: false, error: resolved.error, matches: (resolved.matches || []).map(externalMatchSummary) });
+    const order = resolved.order;
     if (!order) return err(res, 404, UNKNOWN_SCAN_MESSAGE);
     const pieceIndex = scannedPieceIndex(code, order);
     if (pieceIndex == null) return err(res, 400, 'الشحنة ' + order.code + ' متعددة القطع؛ امسح كل قطعة على حدة (' + order.code + '-1 … ' + order.code + '-' + piecesTotalOf(order) + ').');
@@ -3413,7 +3435,9 @@ async function api(req, res, url) {
     const b = await readBody(req);
     const code = String(b.code || '').trim();
     if (!code) return err(res, 400, 'امسح أو اكتب كود الطرد المراد استلام عهدته.');
-    const order = await findOrderByScannedCode(code);
+    const resolved = await resolveScannedCode(code);
+    if (resolved.error) return send(res, resolved.code || 409, { ok: false, error: resolved.error, matches: (resolved.matches || []).map(externalMatchSummary) });
+    const order = resolved.order;
     if (!order) return err(res, 404, UNKNOWN_SCAN_MESSAGE);
     const pieceIndex = scannedPieceIndex(code, order);
     if (pieceIndex == null) return err(res, 400, 'الشحنة ' + order.code + ' متعددة القطع؛ امسح كل قطعة على حدة (' + order.code + '-1 … ' + order.code + '-' + piecesTotalOf(order) + ').');
@@ -3641,9 +3665,17 @@ async function api(req, res, url) {
     if (!q) return err(res, 400, 'اكتب كود الأوردر أو الهاتف أو اسم العميل.');
     let rows = [];
     let scanned = false;
-    const exact = await findOrderByScannedCode(q);
-    if (exact && scannedPieceIndex(q, exact) != null) {
-      rows = [await DB.get('SELECT * FROM orders WHERE id=?', [exact.id])];
+    let scanMessage = '';
+    const resolved = await resolveScannedCode(q);
+    if (resolved.kind === 'external_ambiguous') {
+      return send(res, resolved.code || 409, { ok: false, error: resolved.error, matches: (resolved.matches || []).map(externalMatchSummary) });
+    }
+    if (resolved.kind === 'external_finished') {
+      /* بحث فقط: تظهر الشحنة المنتهية الوحيدة مع رسالة صريحة أنها مقفولة. */
+      rows = [await DB.get('SELECT * FROM orders WHERE id=?', [resolved.order.id])];
+      scanMessage = resolved.error;
+    } else if (resolved.order && scannedPieceIndex(q, resolved.order) != null) {
+      rows = [await DB.get('SELECT * FROM orders WHERE id=?', [resolved.order.id])];
     } else {
       const sc = DB.searchClause(q);
       rows = sc ? await DB.all('SELECT * FROM orders WHERE ' + sc.sql + ' ORDER BY id DESC LIMIT 20', sc.params) : [];
@@ -3657,7 +3689,7 @@ async function api(req, res, url) {
       view.current_courier_name = conflict ? conflict.courier_name : (view.courier_name || '');
       view.current_courier_user_id = conflict ? conflict.courier_user_id : (view.courier_user_id || null);
     }
-    return send(res, 200, { ok: true, q, scanned, orders: views });
+    return send(res, 200, { ok: true, q, scanned, scan_message: scanMessage, orders: views });
   }
 
   if (p === '/api/warehouse/queue' && req.method === 'GET') {
@@ -3850,6 +3882,8 @@ async function api(req, res, url) {
         }
         if (seenKeys.has('c:' + code)) { results.push({ key: code, result: 'duplicate', message: 'الكود مكرر داخل القائمة.' }); continue; }
         seenKeys.add('c:' + code);
+        const resolution = scannedByCode.resolutions && scannedByCode.resolutions.get(code);
+        if (resolution && resolution.error) { results.push({ key: code, result: 'error', message: resolution.error, matches: (resolution.matches || []).map(externalMatchSummary) }); continue; }
         const pre = scannedByCode.get(code);
         const entry = pre ? agg.get(Number(pre.id)) : null;
         const idx = entry ? scannedPieceIndex(code, entry.order) : null;
@@ -4021,6 +4055,8 @@ async function api(req, res, url) {
         }
         if (seen.has('c:' + code)) { results.push({ key: code, result: 'duplicate', message: 'الكود مكرر داخل المحضر.' }); continue; }
         seen.add('c:' + code);
+        const resolution = scannedByCode.resolutions && scannedByCode.resolutions.get(code);
+        if (resolution && resolution.error) { results.push({ key: code, result: 'error', message: resolution.error, matches: (resolution.matches || []).map(externalMatchSummary) }); continue; }
         const pre = scannedByCode.get(code);
         const entry = pre ? agg.get(Number(pre.id)) : null;
         const idx = entry ? scannedPieceIndex(code, entry.order) : null;
@@ -4096,6 +4132,11 @@ async function api(req, res, url) {
     /* إذن التسليم للمرتجعات النهائية فقط؛ المؤجلة لإعادة التوزيع لا تدخله أبدًا.
        عدّ القطع بمرحلة handover: الناقصة القطع لا تدخل الإذن وتظهر سببًا واضحًا. */
     const scannedByCode = codes.length ? await ordersByScannedCodes(codes) : new Map();
+    const scanExcluded = [];
+    codes.forEach(code => {
+      const resolution = scannedByCode.resolutions && scannedByCode.resolutions.get(code);
+      if (resolution && resolution.error) scanExcluded.push({ code, reason: resolution.error, matches: (resolution.matches || []).map(externalMatchSummary) });
+    });
     const handoverPiecesByOrder = new Map();
     for (const code of codes) {
       const o = scannedByCode.get(code);
@@ -4114,7 +4155,7 @@ async function api(req, res, url) {
       const agg = await lockOrdersAggregated(orderIds);
       assertLockedSections(agg, sections);
       const rows = [];
-      const excluded = [];
+      const excluded = [...scanExcluded];
       const pieceInserts = [];
       const pieceInsertKeys = new Set();
       const addHandoverPiece = (oid, idx) => {
@@ -5254,11 +5295,18 @@ async function api(req, res, url) {
     let ids = Array.isArray(b.order_ids) ? b.order_ids.map(Number).filter(n => Number.isFinite(n) && n > 0) : [];
     const codes = parseCodeList(b.codes || '');
     const missingCodes = [];
+    const codeErrors = [];
     if (codes.length) {
       const found = await ordersByScannedCodes(codes);
-      codes.forEach(c => { if (found.has(c)) ids.push(found.get(c).id); else missingCodes.push(c); });
+      codes.forEach(c => {
+        if (found.has(c)) { ids.push(found.get(c).id); return; }
+        missingCodes.push(c);
+        const resolution = found.resolutions && found.resolutions.get(c);
+        if (resolution && resolution.error) codeErrors.push({ code: c, error: resolution.error, matches: (resolution.matches || []).map(externalMatchSummary) });
+      });
     }
     ids = [...new Set(ids)];
+    if (!ids.length && codeErrors.length) return send(res, 409, { ok: false, error: codeErrors[0].error, missing_codes: missingCodes, code_errors: codeErrors });
     if (!ids.length) return err(res, 400, 'اختر شحنة واحدة على الأقل أو الصق أكوادًا صحيحة.');
     let tid = Number(b.trip_id) || 0;
     let createdTrip = false;
@@ -5281,7 +5329,7 @@ async function api(req, res, url) {
       tid = null;
     }
     await audit(user, 'trip.assign', 'trip', tid, null, { assigned: result.assigned, requested: ids.length, trip_courier_id: result.trip_courier_id || null, missing_codes: missingCodes.length, rejected: result.rejected.length });
-    return send(res, 200, { ok: true, trip_id: tid, trip_courier_id: result.trip_courier_id || null, assigned: result.assigned, requested: ids.length, skipped: ids.length - result.assigned, rejected: result.rejected, missing_codes: missingCodes });
+    return send(res, 200, { ok: true, trip_id: tid, trip_courier_id: result.trip_courier_id || null, assigned: result.assigned, requested: ids.length, skipped: ids.length - result.assigned, rejected: result.rejected, missing_codes: missingCodes, code_errors: codeErrors });
   }
   if (p === '/api/trips' && req.method === 'POST') {
     if (!requireRole(res, user, ['office', 'manager'])) return;

@@ -193,7 +193,7 @@ let sqlite = null;
 let pool = null;
 let initPromise = null;
 /* عند تغيير الجداول أو الفهارس أو الترحيلات يجب رفع هذه النسخة حتى تُعاد التهيئة مرة واحدة. */
-const SCHEMA_VERSION = '2026-12-05-go-live-1.2-row-locks-v1';
+const SCHEMA_VERSION = '2026-12-06-go-live-1.5-external-ref-search-v1';
 
 function pgSql(sql) {
   // ترجمة ? إلى $n خارج النصوص المفردة فقط، حتى لا تُفسد علامة استفهام داخل قيمة نصية.
@@ -307,6 +307,10 @@ const INDEXES = [
   /* باركود الشركة الخارجي فريد بين الشحنات النشطة فقط؛ المنتهية/المسوّاة
      لا تمنع إعادة استخدام ملصقها، والفراغ مسموح لشحنات بلا ملصق. */
   "CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_external_ref_active_unique ON orders(external_ref) WHERE external_ref IS NOT NULL AND external_ref<>'' AND settled=0 AND custody_status<>'closed' AND COALESCE(handed_to_sender_at,'')=''",
+  /* فهرس بحث عادي لكل باركود خارجي غير فارغ (نشط ومنتهي): الفريد الجزئي
+     أعلاه يحمي منع التكرار النشط لكنه لا يخدم بحث شحنة مقفولة، فيسقط
+     البحث لمسح كامل على بيانات سنة. على Postgres يُنشأ CONCURRENTLY أدناه. */
+  "CREATE INDEX IF NOT EXISTS idx_orders_external_ref_search ON orders(external_ref) WHERE external_ref IS NOT NULL AND external_ref<>''",
   'CREATE INDEX IF NOT EXISTS idx_orders_sync_ref ON orders(sync_ref)',
   /* go-live-1.2: عهدة مفتوحة واحدة لكل شحنة على مستوى قاعدة البيانات؛
      السطور المحولة (transferred_out) والمقفولة بتقفيلة قسمها لا تُعد مفتوحة. */
@@ -760,7 +764,15 @@ async function migratePg(query) {
     await q("ALTER TABLE users ADD CONSTRAINT users_role_check CHECK(role IN ('manager','office','followup','courier','warehouse'))");
   }
   for (const sql of GO_LIVE_12_CLEANUP_SQL) await q(sql);
-  for (const ix of INDEXES) await q(ix);
+  for (const ix of INDEXES) {
+    /* فهرس بحث الباركود الخارجي على Postgres يُبنى CONCURRENTLY خارج أي
+       معاملة حتى لا يقفل كتابة الشحنات أثناء بنائه على قاعدة سنة. */
+    if (ix.includes('idx_orders_external_ref_search')) continue;
+    await q(ix);
+  }
+  const extIx = await q("SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=current_schema() AND c.relname='idx_orders_external_ref_search'");
+  if (extIx.rows[0] && !extIx.rows[0].indisvalid) await q('DROP INDEX CONCURRENTLY IF EXISTS idx_orders_external_ref_search');
+  await q("CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_orders_external_ref_search ON orders(external_ref) WHERE external_ref IS NOT NULL AND external_ref<>''");
 }
 function migrateSqlite() {
   const areaCols = sqlite.prepare('PRAGMA table_info(areas)').all().map(c => c.name);
@@ -838,8 +850,13 @@ async function initPg() {
   let locked = false;
   try {
     // قفل استشاري على مستوى مخطط الشركة يمنع تصادم CREATE TABLE/INDEX بين نسخ خادم متزامنة.
-    await q('SELECT pg_advisory_lock(hashtext(current_schema()), 20261202)');
-    locked = true;
+    // الانتظار بمحاولات try قصيرة لا بطلب حاجب واحد: النسخة المنتظرة لا تحتفظ
+    // بمعاملة افتراضية مفتوحة، فلا يتعطل CREATE INDEX CONCURRENTLY في deadlock معها.
+    while (!locked) {
+      const r = await q('SELECT pg_try_advisory_lock(hashtext(current_schema()), 20261202) AS locked');
+      locked = !!(r.rows[0] && r.rows[0].locked);
+      if (!locked) await new Promise(resolve => setTimeout(resolve, 50));
+    }
     if (await pgSchemaIsCurrent(q)) return;
     await q(schemaSql());
     await migratePg(q);
