@@ -470,7 +470,7 @@ function updateSyncBadge(pending) {
   else b.textContent = navigator.onLine ? ('متصل' + (pending ? ' — ' + pending + ' حركة بانتظار المزامنة' : ' — لا حركات معلقة')) : ('غير متصل' + (pending ? ' — ' + pending + ' حركة محفوظة على الجهاز' : ''));
   b.className = 'sync-badge' + (pending ? ' pending' : '') + (!navigator.onLine ? ' offline' : '');
 }
-window.addEventListener('online', () => { updateSyncBadge(pendingSyncCount); refreshActionStates(); syncQueue(true); });
+window.addEventListener('online', () => { updateSyncBadge(pendingSyncCount); refreshActionStates(); syncQueue(true).then(() => refreshLiveData('online')); });
 window.addEventListener('offline', () => { updateSyncBadge(pendingSyncCount); refreshActionStates(); });
 
 function normalizeBoot(b) {
@@ -518,9 +518,12 @@ function beginRouteLoad(route) {
   if (S && route === currentRoute) renderRouteSections(route);
   return keys;
 }
-async function loadRouteData(route) {
+async function loadRouteData(route, opts) {
+  opts = opts || {};
   if (!S || !navigator.onLine || sessionExpired) return;
-  const keys = beginRouteLoad(route);
+  /* التحديث الهادئ (دوري/SSE): يجلب بيانات قاعدة البيانات دون وميض «جاري التحميل»
+     ودون استبدال بيانات سليمة بحالة خطأ عند فشل عابر. */
+  const keys = opts.quiet ? routeListKeys(route) : beginRouteLoad(route);
   try {
     await syncQueue(true, { skipLoad: true });
     if (!S || !navigator.onLine || sessionExpired) return;
@@ -533,7 +536,7 @@ async function loadRouteData(route) {
       S.audit = a.audit || [];
       loadHybridStatus();
     } else if (route === 'orders' && ['manager', 'office'].includes(S.user.role)) {
-      await Promise.all([fetchOrdersPage(true), fetchTrips()]);
+      await Promise.all([fetchOrdersPage(!opts.quiet), fetchTrips()]);
       const ex = await ApiClient.get('/api/sync/exceptions?limit=50');
       S.sync_exceptions = ex.sync_exceptions || [];
     } else if (route === 'trips' && ['manager', 'office'].includes(S.user.role)) {
@@ -576,9 +579,9 @@ async function loadRouteData(route) {
     }
     keys.forEach(k => setListState(k, 'ready'));
   } catch (e) {
-    keys.forEach(k => setListState(k, 'error', e));
-    if (e.status === 401) handleSessionExpired();
-    else toast('تعذر تحميل البيانات: ' + e.message, true);
+    if (e.status === 401) { keys.forEach(k => setListState(k, 'error', e)); handleSessionExpired(); }
+    else if (!opts.quiet) { keys.forEach(k => setListState(k, 'error', e)); toast('تعذر تحميل البيانات: ' + e.message, true); }
+    /* في التحديث الهادئ تبقى البيانات المعروضة كما هي؛ المحاولة التالية بعد الفاصل الدوري. */
   }
 }
 /* تحديث عدّادات البدء بعد عمليات لا تعيد تحميل التطبيق كله (مسح المخزن المتتابع). */
@@ -613,8 +616,44 @@ function renderHybridBadge() {
   if (btn) btn.hidden = false;
   b.textContent = 'آخر مزامنة: ' + (hybridStatus.last_sync_at ? fmtDate(hybridStatus.last_sync_at) : 'لم تتم بعد') + ' — حركات معلقة: ' + (hybridStatus.pending || 0) + (hybridStatus.last_error ? ' — خطأ: ' + hybridStatus.last_error : '');
 }
-/* إشعارات محلية لحظية من خادم المكتب (SSE): مسح المخزن يحدّث شاشة المحاسب فورًا.
-   لا اتصال إطلاقًا على السحابة، ولا Polling. */
+/* صحة البيانات لا تعتمد على SSE أبدًا: SSE تنبيه بوجود جديد فقط، والبيانات
+   تُجلب دائمًا من قاعدة البيانات عبر API. كل شاشة تشغيلية تحصل على احتياطي
+   تحديث دوري كل 20 ثانية أثناء ظهورها، وتحديث فوري عند رجوع المستخدم إليها
+   (visibility/focus/pageshow في refreshOnVisible). لا توزيع أحداث بين نسخ
+   الخادم الآن؛ حدث وقع على عامل آخر يظهر خلال الفاصل الدوري كحد أقصى. */
+const LIVE_REFRESH_INTERVAL_MS = 20000;
+const LIVE_REFRESH_ROUTES = new Set(['dashboard', 'orders', 'trips', 'couriers', 'warehouse', 'followup', 'courier']);
+let liveRefreshTimer = null;
+let liveRefreshPromise = null;
+let liveRefreshQueued = false;
+async function refreshLiveData(source) {
+  if (!S || !sessionActive || sessionExpired || !navigator.onLine || document.visibilityState === 'hidden') return null;
+  const route = currentRoute;
+  if (!LIVE_REFRESH_ROUTES.has(route)) return null;
+  if (liveRefreshPromise) { liveRefreshQueued = true; return liveRefreshPromise; }
+  /* لا نزاحم عملية جارية (مسح/حفظ): نتخطى هذه الدورة والدورة التالية تحدّث. */
+  if (source === 'interval' && activeRequests > 0) return null;
+  liveRefreshPromise = (async () => {
+    await refreshBootCounters();
+    await loadRouteData(route, { quiet: true });
+    if (currentRoute !== route || !S || sessionExpired) return;
+    if (route === 'courier' && document.querySelector('.evasion-form:not([hidden])')) {
+      /* نموذج تهرب مفتوح: حدّث طلبات النقل فقط حتى لا يضيع وصف المكان أو الصورة المختارة. */
+      renderCourierTransferRequests();
+      refreshActionStates();
+      return;
+    }
+    renderRouteSections(route);
+  })().catch(() => {}).finally(() => {
+    liveRefreshPromise = null;
+    if (liveRefreshQueued) { liveRefreshQueued = false; refreshLiveData('queued'); }
+  });
+  return liveRefreshPromise;
+}
+function startLiveRefresh() {
+  if (liveRefreshTimer) return;
+  liveRefreshTimer = setInterval(() => { refreshLiveData('interval'); }, LIVE_REFRESH_INTERVAL_MS);
+}
 let localEvents = null;
 let localEventsTimer = null;
 function startLocalEvents() {
@@ -622,16 +661,15 @@ function startLocalEvents() {
   if (!['manager', 'office', 'warehouse', 'followup'].includes(S.user.role)) return;
   try {
     localEvents = new EventSource('/api/events');
+    localEvents.onopen = () => { localEvents._errShown = false; };
     localEvents.onmessage = e => {
       let msg = {};
       try { msg = JSON.parse(e.data || '{}'); } catch (err) { return; }
       if (!String(msg.type || '').startsWith('warehouse.')) return;
       clearTimeout(localEventsTimer);
-      localEventsTimer = setTimeout(() => {
-        if (!sessionExpired && navigator.onLine) load().catch(() => {});
-      }, 250);
+      localEventsTimer = setTimeout(() => { refreshLiveData('sse'); }, 250);
     };
-    localEvents.onerror = () => { if (!localEvents._errShown) { localEvents._errShown = true; toast('انقطع بث الإشعارات المحلية؛ ستتحدث الشاشة عند إعادة التحميل.', true); } };
+    localEvents.onerror = () => { if (!localEvents._errShown) { localEvents._errShown = true; toast('انقطع بث الإشعارات اللحظية؛ التحديث الدوري ما زال يعمل وستظهر البيانات الجديدة خلال ثوانٍ.', true); } };
   } catch (e) { localEvents = null; }
 }
 async function load() {
@@ -660,6 +698,7 @@ async function load() {
   renderRouteSections(currentRoute);
   refreshPendingCount();
   refreshActionStates();
+  startLiveRefresh();
   startLocalEvents();
 }
 function handleSessionExpired() {
@@ -3812,6 +3851,7 @@ renderImportPreview();
         sessionActive = true;
         currentRoute = routeFromHash() || homeRoute();
         render();
+        startLiveRefresh();
         toast('تعذر الاتصال بالخادم. تُعرض بيانات آخر مزامنة محفوظة على الجهاز.', true);
         return;
       }
